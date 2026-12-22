@@ -44,6 +44,14 @@ fn read(folder: &OwnedFd, path: &str) -> Result<Vec<u8>, Errno> {
     }
 }
 
+/// For files that say nothing about whether the process is protected.
+fn side_reason(error: Errno) -> Reason {
+    match reason(error) {
+        Reason::Denied => Reason::Failed,
+        other => other,
+    }
+}
+
 fn reason(error: Errno) -> Reason {
     match error {
         Errno::ACCESS | Errno::PERM => Reason::Denied,
@@ -125,50 +133,43 @@ pub enum Liveness {
     Unknown,
 }
 
+/// Why there is no usable sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gone {
+    Exited,
+    /// The handle can no longer answer.
+    Unknown,
+    Protected,
+}
+
 /// Why a target cannot be observed.
 #[derive(Debug, PartialEq)]
 pub enum OpenError {
     Absent,
-    Hidden,
+    Protected,
     Exited,
-    Thread {
-        owner: Option<(u32, Option<String>)>,
-    },
+    Thread { owner: Option<u32> },
     Inconclusive,
     System(&'static str, Errno),
 }
 
 impl OpenError {
-    pub fn message(&self, pid: u32) -> Vec<String> {
-        let line = match self {
-            OpenError::Absent => format!("error: there is no process {pid}."),
-            OpenError::Hidden => format!(
-                "error: process {pid} exists, but this system hides it from you (see hidepid in proc(5))."
-            ),
-            OpenError::Exited => format!(
-                "error: process {pid} has already exited. Its parent has not collected it yet."
-            ),
-            OpenError::Thread { owner: None } => format!(
-                "error: {pid} is a thread, not a process. The process that owns it cannot be read."
-            ),
-            OpenError::Thread {
-                owner: Some((owner, name)),
-            } => {
-                let name = name.as_ref().map(|name| format!(" ({name})"));
-                return vec![
-                    format!(
-                        "error: {pid} is a thread of process {owner}{}, not a process.",
-                        name.unwrap_or_default()
-                    ),
-                    format!("Run: process-analyzer {owner}"),
-                ];
+    pub fn message(&self, pid: u32) -> String {
+        match self {
+            OpenError::Absent => format!("There is no process {pid}."),
+            OpenError::Protected => {
+                format!("{pid} is protected. It needs sudo, which is not supported yet.")
             }
-            OpenError::Inconclusive => {
-                format!("error: process {pid} does not exist or is not accessible.")
+            OpenError::Exited => format!("{pid} has already exited."),
+            OpenError::Thread { owner: Some(owner) } => {
+                format!("{pid} is a thread. Use {owner}.")
             }
-            OpenError::System(what, error) => format!("error: {what}: {error}"),
-        };
-        vec![line]
+            OpenError::Thread { owner: None } => {
+                format!("{pid} is a thread, and its process cannot be read.")
+            }
+            OpenError::Inconclusive => format!("{pid} does not exist or is not accessible."),
+            OpenError::System(what, error) => format!("{what}: {error}"),
+        }
     }
 }
 
@@ -184,19 +185,17 @@ fn classify(
     match pidfd {
         Ok(Liveness::Exited) => Some(OpenError::Exited),
         Ok(Liveness::Alive) if folder.is_ok() => None,
-        Ok(Liveness::Alive) if is_hidden => Some(OpenError::Hidden),
+        Ok(Liveness::Alive) if is_hidden => Some(OpenError::Protected),
         Ok(_) => Some(OpenError::Inconclusive),
         Err(Errno::SRCH) => Some(OpenError::Absent),
         Err(Errno::NOSYS) => Some(OpenError::System(
-            "this kernel has no process handles; Linux 5.3 or newer is needed",
+            "Linux 5.3 or newer is needed",
             Errno::NOSYS,
         )),
         // Older kernels answer EINVAL for a thread, but also in other cases.
         // The folder can still settle it.
         Err(error @ (Errno::NOENT | Errno::INVAL)) => match owner {
-            Some(owner) if owner != pid => Some(OpenError::Thread {
-                owner: Some((owner, None)),
-            }),
+            Some(owner) if owner != pid => Some(OpenError::Thread { owner: Some(owner) }),
             None if error == Errno::NOENT => Some(OpenError::Thread { owner: None }),
             _ => Some(OpenError::Inconclusive),
         },
@@ -299,7 +298,7 @@ pub struct Target {
 impl Target {
     pub fn open(pid: u32) -> Result<Target, OpenError> {
         let root = open_folder(rustix::fs::CWD, "/proc")
-            .map_err(|error| OpenError::System("cannot open /proc", error))?;
+            .map_err(|error| OpenError::System("Cannot open /proc", error))?;
         let raw_pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
         let raw_pid = raw_pid.ok_or(OpenError::Absent)?;
 
@@ -324,21 +323,11 @@ impl Target {
             u32::try_from(owner).ok()
         });
         let opened = folder.as_ref().map(|_| ()).map_err(|error| *error);
-        match classify(pid, opened, alive, owner) {
-            None => {}
-            Some(OpenError::Thread {
-                owner: Some((owner, _)),
-            }) => {
-                let stat = read(&root, &format!("{owner}/stat")).ok();
-                let name = stat.as_deref().and_then(parse_stat).map(|stat| stat.name);
-                return Err(OpenError::Thread {
-                    owner: Some((owner, name)),
-                });
-            }
-            Some(error) => return Err(error),
+        if let Some(error) = classify(pid, opened, alive, owner) {
+            return Err(error);
         }
-        match (folder, pidfd, stat) {
-            (Ok(folder), Ok(pidfd), Some(stat)) => Ok(Target {
+        let target = match (folder, pidfd, stat) {
+            (Ok(folder), Ok(pidfd), Some(stat)) => Target {
                 pid,
                 start_ticks: stat.start_ticks,
                 // This process always has open descriptors, so a size of 0
@@ -348,8 +337,13 @@ impl Target {
                 root,
                 folder,
                 pidfd,
-            }),
-            _ => Err(OpenError::Inconclusive),
+            },
+            _ => return Err(OpenError::Inconclusive),
+        };
+        // Known before anything is created for a recording.
+        match target.sample() {
+            Err(Gone::Protected) => Err(OpenError::Protected),
+            _ => Ok(target),
         }
     }
 
@@ -364,15 +358,17 @@ impl Target {
     /// Reads everything, then checks the process handle again. If the target
     /// is gone by then, the readings are discarded even if all files were
     /// readable, because an exited process still shows zeros.
-    pub fn sample(&self) -> Result<Readings, Liveness> {
+    pub fn sample(&self) -> Result<Readings, Gone> {
         let readings = self.read_all();
         match self.liveness() {
-            Liveness::Alive => Ok(readings),
-            gone => Err(gone),
+            Liveness::Alive => readings.ok_or(Gone::Protected),
+            Liveness::Exited => Err(Gone::Exited),
+            Liveness::Unknown => Err(Gone::Unknown),
         }
     }
 
-    fn read_all(&self) -> Readings {
+    /// Returns None if the kernel refuses a basic reading.
+    fn read_all(&self) -> Option<Readings> {
         let stat = match read(&self.folder, "stat") {
             Ok(bytes) => parse_stat(&bytes).ok_or(Reason::Failed),
             Err(error) => Err(reason(error)),
@@ -434,18 +430,33 @@ impl Target {
         set(Metric::HostAvailable, size(&meminfo, "MemAvailable:"));
         set(Metric::HostOomKills, number(&vmstat, "oom_kill "));
 
-        Readings {
+        let exe = match main_thread_exited {
+            true => Reading::missing(Reason::MainThreadExited),
+            false => exe,
+        };
+        let denied = Some(Reason::Denied);
+        if exe.reason() == denied {
+            return None;
+        }
+        for metric in METRICS {
+            let reading = &mut values[metric as usize];
+            if reading.reason() == denied {
+                if metric.is_basic() {
+                    return None;
+                }
+                *reading = Reading::missing(Reason::Failed);
+            }
+        }
+
+        Some(Readings {
             start_ticks: from_stat(|stat| stat.start_ticks),
             name: match &stat {
                 Ok(stat) => Reading::Value(stat.name.clone()),
                 Err(reason) => Reading::missing(*reason),
             },
-            exe: match main_thread_exited {
-                true => Reading::missing(Reason::MainThreadExited),
-                false => exe,
-            },
+            exe,
             values,
-        }
+        })
     }
 
     fn descriptors(&self) -> Reading<u64> {
@@ -501,7 +512,7 @@ impl Target {
                     None => all.lines().collect::<Vec<_>>().join("; "),
                 })
             }
-            Err(error) => Reading::missing(reason(error)),
+            Err(error) => Reading::missing(side_reason(error)),
         }
     }
 
@@ -510,7 +521,7 @@ impl Target {
     pub fn children(&self) -> Reading<Vec<Child>> {
         let entries = match Dir::read_from(&self.root) {
             Ok(entries) => entries,
-            Err(error) => return Reading::missing(reason(error)),
+            Err(error) => return Reading::missing(side_reason(error)),
         };
         let mut children = Vec::new();
         for entry in entries.flatten() {
@@ -770,20 +781,58 @@ pub mod tests {
     #[test]
     fn missing_files_and_lines_keep_their_reason() {
         let (fake, target) = Fake::new("reasons");
-        fake.deny("io");
-        fake.deny("fd");
         fake.write("42/limits", "Max open files  many\n");
+        fake.write("42/io", "read_bytes: x\nwrite_bytes: 1\n");
         fake.write("vmstat", "pgfault 1\n");
         fs::remove_file(fake.path.join("42/exe")).unwrap();
         let readings = target.sample().unwrap();
         let why = |metric| get(&readings, metric).reason();
-        assert_eq!(why(Metric::ReadBytes), Some(Reason::Denied));
-        // The kernel does not count descriptors here, and listing is denied.
-        assert_eq!(why(Metric::Descriptors), Some(Reason::Denied));
+        assert_eq!(why(Metric::ReadBytes), Some(Reason::Failed));
+        assert_eq!(why(Metric::WriteBytes), None);
+        assert_eq!(why(Metric::CancelledWriteBytes), Some(Reason::Unsupported));
         assert_eq!(why(Metric::DescriptorLimit), Some(Reason::Failed));
         assert_eq!(why(Metric::HostOomKills), Some(Reason::Unsupported));
         assert_eq!(why(Metric::Rss), None);
         assert_eq!(readings.exe.reason(), Some(Reason::Unsupported));
+    }
+
+    #[test]
+    fn one_refused_basic_reading_means_protected() {
+        for file in ["stat", "status", "io", "fd"] {
+            let (fake, target) = Fake::new(&format!("protected-{file}"));
+            assert!(target.sample().is_ok());
+            fake.deny(file);
+            assert_eq!(target.sample().unwrap_err(), Gone::Protected, "{file}");
+        }
+
+        // The executable, which is a link into a closed folder here.
+        let (fake, target) = Fake::new("protected-exe");
+        let closed = fake.path.join("42/closed");
+        fs::create_dir(&closed).unwrap();
+        fs::write(closed.join("program"), "").unwrap();
+        fs::remove_file(fake.path.join("42/exe")).unwrap();
+        symlink(closed.join("program"), fake.path.join("42/exe")).unwrap();
+        assert!(target.sample().is_ok());
+        fake.deny("closed");
+        assert_eq!(target.sample().unwrap_err(), Gone::Protected);
+        fake.allow("closed");
+
+        // The soft limit is no basic reading, and other reasons do not count.
+        fake.deny("limits");
+        fake.write("42/io", "");
+        fake.write("42/status", "VmRSS: x\nVmSwap: x\n");
+        let readings = target.sample().unwrap();
+        let why = |metric| get(&readings, metric).reason();
+        assert_eq!(why(Metric::DescriptorLimit), Some(Reason::Failed));
+        assert_eq!(why(Metric::ReadBytes), Some(Reason::Unsupported));
+        assert_eq!(why(Metric::Swap), Some(Reason::Failed));
+
+        // An ended main thread refuses some files too, but is not protected.
+        fake.write("42/stat", &STAT.replace(") S ", ") Z "));
+        fake.deny("io");
+        let readings = target.sample().unwrap();
+        let why = get(&readings, Metric::ReadBytes).reason();
+        assert_eq!(why, Some(Reason::MainThreadExited));
     }
 
     #[test]
@@ -826,14 +875,14 @@ pub mod tests {
         fake.exit();
         // Every file is still readable.
         assert!(read(&target.folder, "stat").is_ok());
-        assert_eq!(target.sample().unwrap_err(), Liveness::Exited);
+        assert_eq!(target.sample().unwrap_err(), Gone::Exited);
     }
 
     #[test]
     fn a_broken_handle_is_not_an_exit() {
         let (_fake, mut target) = Fake::new("broken");
         target.break_handle();
-        assert_eq!(target.sample().unwrap_err(), Liveness::Unknown);
+        assert_eq!(target.sample().unwrap_err(), Gone::Unknown);
     }
 
     #[test]
@@ -861,12 +910,12 @@ pub mod tests {
         let cases = [
             (Ok(()), alive, Some(42), None),
             (Err(Errno::NOENT), Err(Errno::SRCH), None, Some(Absent)),
-            (Err(Errno::NOENT), alive, None, Some(Hidden)),
-            (Err(Errno::PERM), alive, None, Some(Hidden)),
+            (Err(Errno::NOENT), alive, None, Some(Protected)),
+            (Err(Errno::PERM), alive, None, Some(Protected)),
             (Ok(()), Ok(Liveness::Exited), Some(42), Some(Exited)),
             (Err(Errno::NOENT), Ok(Liveness::Exited), None, Some(Exited)),
-            (Ok(()), Err(Errno::NOENT), Some(7), thread(Some((7, None)))),
-            (Ok(()), Err(Errno::INVAL), Some(7), thread(Some((7, None)))),
+            (Ok(()), Err(Errno::NOENT), Some(7), thread(Some(7))),
+            (Ok(()), Err(Errno::INVAL), Some(7), thread(Some(7))),
             (Err(Errno::NOENT), Err(Errno::NOENT), None, thread(None)),
             // Answers that do not settle the question.
             (
@@ -885,7 +934,7 @@ pub mod tests {
         }
         assert_eq!(
             Inconclusive.message(42),
-            ["error: process 42 does not exist or is not accessible."]
+            "42 does not exist or is not accessible."
         );
     }
 
@@ -1003,12 +1052,58 @@ pub mod tests {
         // Not collected yet, so every file is still there, showing zeros.
         while slow.liveness() == Liveness::Alive {}
         assert!(read(&slow.folder, "stat").is_ok());
-        assert_eq!(slow.sample().unwrap_err(), Liveness::Exited);
+        assert_eq!(slow.sample().unwrap_err(), Gone::Exited);
         assert_eq!(Target::open(child.id()).unwrap_err(), OpenError::Exited);
 
         child.wait().unwrap();
         assert!(read(&slow.folder, "stat").is_err());
         assert_eq!(Target::open(child.id()).unwrap_err(), OpenError::Absent);
+    }
+
+    /// The kernel refuses some files of a process that is about to end, while
+    /// it still counts as alive. That must not look like protection.
+    #[test]
+    fn a_process_that_ends_is_never_taken_for_protected() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let ends = "print(flush=True); time.sleep(0.005)";
+        let thread = format!(
+            "import ctypes, threading, time\n\
+             threading.Thread(target=time.sleep, args=(0.05,)).start()\n\
+             {ends}; ctypes.CDLL(None).pthread_exit(None)"
+        );
+        let process = format!("import time; {ends}");
+        std::thread::scope(|scope| {
+            for script in [&thread, &process] {
+                scope.spawn(move || {
+                    for _ in 0..40 {
+                        let mut child = Command::new("python3")
+                            .args(["-S", "-c", script])
+                            .stdout(Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        let out = child.stdout.as_mut().unwrap();
+                        out.read_exact(&mut [0]).unwrap();
+                        // On a slow computer it can end before it is opened.
+                        match Target::open(child.id()) {
+                            Err(error) => assert_eq!(error, OpenError::Exited),
+                            Ok(target) => loop {
+                                if let Err(gone) = target.sample() {
+                                    assert_eq!(gone, Gone::Exited);
+                                    break;
+                                }
+                            },
+                        }
+                        child.wait().unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn init_is_protected() {
+        assert_eq!(Target::open(1).unwrap_err(), OpenError::Protected);
     }
 
     #[test]
@@ -1021,23 +1116,11 @@ pub mod tests {
             });
             let thread = told.recv().unwrap().as_raw_pid() as u32;
             let error = Target::open(thread).unwrap_err();
-            let name = fs::read(format!("/proc/{}/comm", std::process::id())).unwrap();
-            let name = text(name.trim_ascii_end());
             let owner = std::process::id();
-            assert_eq!(
-                error,
-                OpenError::Thread {
-                    owner: Some((owner, Some(name.clone())))
-                }
-            );
+            assert_eq!(error, OpenError::Thread { owner: Some(owner) });
             assert_eq!(
                 error.message(thread),
-                [
-                    format!(
-                        "error: {thread} is a thread of process {owner} ({name}), not a process."
-                    ),
-                    format!("Run: process-analyzer {owner}")
-                ]
+                format!("{thread} is a thread. Use {owner}.")
             );
         });
     }

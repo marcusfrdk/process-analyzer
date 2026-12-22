@@ -41,7 +41,6 @@ fn an_own_process_has_every_metric() {
     recording.stop().expect(0);
 
     let report = home.report();
-    assert_eq!(report["coverage"]["level"], "full");
     for (metric, coverage) in report["coverage"]["metrics"].as_object().unwrap() {
         assert_eq!(
             coverage,
@@ -57,43 +56,6 @@ fn an_own_process_has_every_metric() {
     // The target is unharmed.
     let state = fs::read_to_string(format!("/proc/{}/stat", target.id())).unwrap();
     assert!(state.contains(") S "), "{state}");
-}
-
-#[test]
-fn a_foreign_process_is_partly_readable() {
-    let home = Home::new("foreign");
-    let ended = ended(home.run(&["1", "--duration", "2s", "--interval", "100ms"])).expect(0);
-    // Explained once, although every one of the 21 samples was denied.
-    assert_eq!(ended.err.matches("storage I/O").count(), 1, "{ended:?}");
-    assert_eq!(
-        ended.err.matches("permission denied").count(),
-        1,
-        "{ended:?}"
-    );
-    assert!(
-        ended
-            .out
-            .contains("Storage I/O   unavailable: permission denied")
-    );
-
-    let report = home.report();
-    assert_eq!(report["coverage"]["level"], "partial");
-    assert_eq!(report["target"]["exe"], json!({"missing": "denied"}));
-    for metric in ["read_bytes", "write_bytes", "cancelled_write_bytes"] {
-        let readings = recent(&report, metric);
-        assert!(readings.len() >= 15);
-        assert!(
-            readings
-                .iter()
-                .all(|reading| *reading == json!({"missing": "denied"}))
-        );
-    }
-    let rate = &report["totals"]["read_bytes_per_s"];
-    assert_eq!(
-        (&rate["n"], &rate["max"], &rate["mean"]),
-        (&json!(0), &Value::Null, &Value::Null)
-    );
-    assert!(recent(&report, "rss_bytes").iter().all(Value::is_u64));
 }
 
 #[test]
@@ -146,12 +108,13 @@ fn collected_children_count_only_where_they_should() {
         .as_u64()
         .unwrap();
     assert!(written >= 20 << 20, "{written}");
-    assert!(
-        ended
-            .out
-            .contains("includes collected children, but not running ones")
-    );
-    assert!(ended.out.contains("collected children used"));
+    // The summary shows the I/O, and not the CPU of the child.
+    let row = |label: &str| {
+        let mut lines = ended.out.lines().map(str::trim_start);
+        lines.find(|line| line.starts_with(label)).unwrap()
+    };
+    assert!(row("Write").contains(" MiB/s"), "{}", ended.out);
+    assert!(!ended.out.contains("child"), "{}", ended.out);
 }
 
 #[test]
@@ -164,11 +127,8 @@ fn running_children_are_listed_apart() {
     assert_eq!(children["running"]["last"]["value"], 1);
     assert!(children["last_check_ms"].is_u64() && children["last_check_utc"].is_string());
     let child = children["names"][0]["pid"].as_u64().unwrap();
-    assert!(
-        ended.out.contains("1 at the last check at +0:00:0"),
-        "{}",
-        ended.out
-    );
+    let note = "\n  1 running child, not included\n";
+    assert!(ended.out.ends_with(note), "{}", ended.out);
     let child = Pid::from_raw(child as i32).unwrap();
     rustix::process::kill_process(child, Signal::KILL).unwrap();
 }
@@ -190,9 +150,12 @@ fn more_descriptors_than_the_soft_limit() {
     let row = ended
         .out
         .lines()
-        .find(|line| line.starts_with("Descriptors"))
+        .find(|line| line.contains("Descriptors"))
         .unwrap();
-    assert_eq!(row, format!("Descriptors   {listed}   (soft limit 5)"));
+    let words: Vec<_> = row.split_whitespace().collect();
+    let count = listed.to_string();
+    let expected = ["Descriptors", &count, &count, &count, "soft", "limit", "5"];
+    assert_eq!(words, expected);
 }
 
 #[test]
@@ -218,7 +181,12 @@ fn an_exited_target_ends_the_recording_without_zeros() {
     );
     assert_eq!(report["samples"]["taken"], rss.len());
     assert_eq!(report["recent"][0], before["recent"][0]);
-    assert!(ended.out.contains("Ended         target "), "{}", ended.out);
+    let note = ended.out.lines().last().unwrap();
+    assert!(
+        ["  Killed by SIGKILL", "  Exited, cause unknown"].contains(&note),
+        "{}",
+        ended.out
+    );
 }
 
 #[test]
@@ -232,8 +200,10 @@ fn one_accepted_sample_is_enough_for_a_report() {
     assert_eq!(report["samples"]["taken"], 1);
     assert_eq!(report["stop"]["reason"], "target_exited");
     assert_eq!(report["state"], "complete");
-    let row = "CPU           not enough samples (1 taken; at least 2 needed)";
-    assert!(ended.out.contains(row), "{}", ended.out);
+    // One sample has no rate, which is not the same as zero.
+    let row = ended.out.lines().find(|line| line.contains("CPU")).unwrap();
+    let words: Vec<_> = row.split_whitespace().collect();
+    assert_eq!(words, ["CPU", "n/a", "n/a", "n/a"]);
 }
 
 #[test]
@@ -247,7 +217,7 @@ fn a_deleted_history_is_not_said_to_remain() {
         ended.err.contains("No earlier version remains at /"),
         "{ended:?}"
     );
-    assert!(ended.out.starts_with("NOT SAVED: "));
+    assert!(ended.out.ends_with("\n  Not saved\n"), "{}", ended.out);
 }
 
 #[test]
@@ -347,11 +317,9 @@ fn an_ended_main_thread_keeps_the_recording_going() {
         report["target"]["exe"],
         json!({"missing": "main_thread_exited"})
     );
-    assert!(
-        ended
-            .out
-            .contains("Memory (RSS)  unavailable: the main thread has ended")
-    );
+    let row = ended.out.lines().find(|line| line.contains("Memory"));
+    let words: Vec<_> = row.unwrap().split_whitespace().collect();
+    assert_eq!(words, ["Memory", "n/a", "n/a", "n/a"]);
 }
 
 #[test]
@@ -387,11 +355,8 @@ fn programs_and_names_that_change() {
             .count(),
         1
     );
-    assert!(
-        ended
-            .out
-            .contains("shown separately for each program (1 program change)")
-    );
+    let note = "\n  Program changed at 0:00:0";
+    assert!(ended.out.contains(note), "{}", ended.out);
 }
 
 #[test]
@@ -484,18 +449,13 @@ fn the_second_ctrl_c_ends_everything_at_once() {
     recording.signal(Signal::INT);
     let ended = recording.end().expect(1);
     drop(held);
-    assert!(
-        ended.out.is_empty() && !ended.err.contains("saved"),
-        "{ended:?}"
-    );
+    assert!(ended.out.is_empty() && ended.err.is_empty(), "{ended:?}");
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(fs::read(&path).unwrap(), checkpoint);
     let opened = common::ended(home.run(&["report", "last"])).expect(0);
     assert!(
-        opened
-            .out
-            .contains("INTERRUPTED: this report is incomplete"),
+        opened.out.contains("\n  Interrupted, last saved "),
         "{}",
         opened.out
     );
@@ -518,14 +478,12 @@ fn a_killed_analyzer_leaves_an_interrupted_report() {
     };
     assert_eq!(state(), "recording");
     let live = ended(home.run(&["report", "last"])).expect(0);
-    assert!(live.out.contains("still recording; last checkpoint"));
+    assert!(live.out.contains("\n  Still recording, last saved "));
     recording.signal(Signal::KILL);
     recording.end();
     assert_eq!(state(), "interrupted");
     let gone = ended(home.run(&["report", "last"])).expect(0);
-    assert!(
-        gone.out.contains("INTERRUPTED") && gone.out.contains("Nothing after its last checkpoint")
-    );
+    assert!(gone.out.contains("\n  Interrupted, last saved "));
 
     // A running process with the same PID, but another start time or boot, is
     // not the analyzer either.
@@ -567,8 +525,9 @@ fn a_replaced_report_is_left_alone() {
     fs::rename(&other, &path).unwrap();
     let ended = recording.stop().expect(1);
     assert_eq!(fs::read_to_string(&path).unwrap(), "precious");
-    assert!(ended.out.starts_with("NOT SAVED: "));
+    assert!(ended.out.ends_with("\n  Not saved\n"), "{}", ended.out);
     assert!(ended.err.contains("was left alone"));
+    assert_eq!(ended.err.lines().count(), 1, "{ended:?}");
     let kept = ended
         .err
         .lines()
@@ -578,7 +537,7 @@ fn a_replaced_report_is_left_alone() {
         .next()
         .unwrap();
     let opened = common::ended(home.run(&["report", kept])).expect(0);
-    assert!(opened.out.contains("stopped with Ctrl+C"));
+    assert_eq!(opened.out.lines().next(), ended.out.lines().next());
 }
 
 #[test]
@@ -632,13 +591,14 @@ fn an_analyzer_error_still_saves_the_recording() {
     let told = || fs::read_to_string(&messages).unwrap();
     wait_for("the error", || {
         told()
-            .contains("error: cannot wait for the next sample")
+            .contains("Cannot wait for the next sample")
             .then_some(())
     });
     change(4096);
     drop(hold.reached());
     let ended = recording.end().expect(1);
-    assert!(told().contains("Report saved: ") && ended.out.contains("process-analyzer failed"));
+    assert!(told().contains("\nSaved /"), "{}", told());
+    assert!(ended.out.ends_with("\n  Stopped by an internal error\n"));
     let report = home.report();
     assert_eq!(report["stop"]["reason"], "analyzer_error");
     assert_eq!(report["state"], "complete");
@@ -669,27 +629,146 @@ fn open_terminal(path: &str) -> File {
         .unwrap()
 }
 
-#[test]
-fn the_status_line_needs_a_terminal() {
-    for (quiet, expected) in [(false, true), (true, false)] {
-        let home = Home::new(&format!("status-{quiet}"));
-        let target = Target::idle();
-        let (mut window, path) = terminal();
-        let mut args = vec!["--duration", "500ms", "--interval", "100ms"];
-        args.extend(quiet.then_some("--quiet"));
-        let recording = home.start_unchecked(target.id(), &args, |command| {
-            command.stderr(open_terminal(&path));
-        });
-        recording.end().expect(0);
-        // Everything was written already, so one read returns all of it.
-        let mut shown = vec![0; 1 << 16];
-        let length = window.read(&mut shown).unwrap();
-        let shown = String::from_utf8_lossy(&shown[..length]);
-        let updates = shown.matches("\r\x1b[2K0:00:00  gaps 0  CPU ").count();
-        assert_eq!(updates >= 3, expected, "{shown:?}");
-        assert_eq!(shown.contains("  descriptors "), expected);
-        assert!(shown.contains("Report saved: "), "{shown:?}");
+/// What a terminal shows after a program has written this. It knows only the
+/// codes that the panel uses, and fails on any other.
+fn screen(written: &str, columns: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let (mut row, mut column) = (0, 0);
+    let mut rest = written.chars();
+    while let Some(c) = rest.next() {
+        match c {
+            '\r' => column = 0,
+            '\n' => row += 1,
+            '\x1b' => {
+                assert_eq!(rest.next(), Some('['));
+                let mut code = String::new();
+                while !code.ends_with(|c: char| c.is_ascii_alphabetic()) {
+                    code.push(rest.next().unwrap());
+                }
+                let cut: String = lines[row].chars().take(column).collect();
+                match code.split_at(code.len() - 1) {
+                    (_, "m") => {}
+                    (up, "A") => row -= up.parse::<usize>().unwrap(),
+                    ("", "K") => lines[row] = cut,
+                    ("", "J") => {
+                        lines[row] = cut;
+                        lines.truncate(row + 1);
+                    }
+                    _ => panic!("unexpected code {code:?}"),
+                }
+            }
+            c => {
+                assert!(column < columns, "a line is too long");
+                let mut line: Vec<_> = lines[row].chars().collect();
+                line.resize(line.len().max(column + 1), ' ');
+                line[column] = c;
+                lines[row] = line.into_iter().collect();
+                column += 1;
+            }
+        }
+        lines.resize(lines.len().max(row + 1), String::new());
     }
+    lines
+}
+
+/// Records for half a second with a terminal of this size, and returns
+/// everything that was written to it.
+fn shown(name: &str, size: (u16, u16), args: &[&str], change: fn(&mut Command)) -> String {
+    let home = Home::new(name);
+    let target = Target::idle();
+    let (mut window, path) = terminal();
+    let size = rustix::termios::Winsize {
+        ws_col: size.0,
+        ws_row: size.1,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    rustix::termios::tcsetwinsize(&window, size).unwrap();
+    let mut all = vec!["--duration", "500ms", "--interval", "100ms"];
+    all.extend(args);
+    let recording = home.start_unchecked(target.id(), &all, |command| {
+        command.env_remove("NO_COLOR");
+        command.stdout(open_terminal(&path));
+        command.stderr(open_terminal(&path));
+        change(command);
+    });
+    recording.end().expect(0);
+    // Everything was written already, so one read returns all of it.
+    let mut shown = vec![0; 1 << 16];
+    let length = window.read(&mut shown).unwrap();
+    String::from_utf8(shown[..length].to_vec()).unwrap()
+}
+
+const ROWS: [&str; 7] = [
+    "CPU",
+    "Memory",
+    "Swap",
+    "Threads",
+    "Descriptors",
+    "Read",
+    "Write",
+];
+
+#[test]
+fn the_panel_is_drawn_in_place_and_removed() {
+    let written = shown("panel", (90, 30), &["--label", "my label"], |_| {});
+    // Every draw ends by clearing what is left below it.
+    let draws: Vec<_> = written.split_inclusive("\x1b[J").collect();
+    assert!(draws.len() > 4, "{written:?}");
+    let panel = screen(&draws[..3].concat(), 90);
+    assert_eq!(panel.len(), 9, "{panel:#?}");
+    assert!(panel[0].starts_with("my label  sh "), "{panel:#?}");
+    assert!(panel[0].ends_with(" / 0:00:00"), "{panel:#?}");
+    for (line, row) in panel[2..].iter().zip(ROWS) {
+        assert!(line.trim_start().starts_with(row), "{panel:#?}");
+    }
+    // At the end only the summary and the save line are there.
+    // A long path may wrap, so its line is looked at separately.
+    let (before, path) = written.split_once("Saved /").unwrap();
+    assert_eq!(path.matches('\n').count(), 1, "{path:?}");
+    let end = screen(before, 90);
+    assert_eq!(end.len(), 11, "{end:#?}");
+    assert!(end[0].starts_with("my label  sh ") && end[0].ends_with("0.5 s"));
+    for (line, row) in end[3..].iter().zip(ROWS) {
+        assert!(line.trim_start().starts_with(row), "{end:#?}");
+    }
+    assert_eq!(end[10], "");
+}
+
+#[test]
+fn a_low_terminal_shows_only_the_first_line() {
+    let written = shown("low", (90, 3), &[], |_| {});
+    let draws: Vec<_> = written.split_inclusive("\x1b[J").collect();
+    let panel = screen(&draws[..3].concat(), 90);
+    assert_eq!(panel.len(), 1, "{panel:#?}");
+    assert!(panel[0].starts_with("sh ") && panel[0].contains("0:00:00 / 0:00:00"));
+}
+
+#[test]
+fn a_quiet_recording_has_no_panel() {
+    let written = shown("quiet-terminal", (90, 30), &["--quiet"], |_| {});
+    // Neither a redraw nor a removal, only colors.
+    assert!(!written.contains("\x1b[K") && !written.contains("\x1b[J"));
+    let (summary, _) = written.split_once("Saved /").unwrap();
+    assert_eq!(screen(summary, 90).len(), 11, "{summary:?}");
+}
+
+#[test]
+fn color_can_be_turned_off() {
+    let color = |written: &str| {
+        let codes = written.split("\x1b[").skip(1);
+        let ends = |code: &str| code.find(|c: char| c.is_ascii_alphabetic());
+        let mut codes = codes.map(|code| &code[ends(code).unwrap()..][..1]);
+        codes.any(|code| code == "m")
+    };
+    let normal = shown("color", (90, 30), &[], |_| {});
+    let empty = shown("color-empty", (90, 30), &[], |command| {
+        command.env("NO_COLOR", "");
+    });
+    let without = shown("color-off", (90, 30), &[], |command| {
+        command.env("NO_COLOR", "1");
+    });
+    assert!(color(&normal) && color(&empty) && !color(&without));
 }
 
 #[test]
@@ -761,7 +840,7 @@ fn a_checkpoint_follows_every_30_seconds() {
     recording.signal(Signal::KILL);
     recording.end();
     let opened = ended(home.run(&["report", "last"])).expect(0);
-    assert!(opened.out.contains("INTERRUPTED"));
+    assert!(opened.out.contains("\n  Interrupted, last saved "));
     assert_eq!(home.report(), second);
 }
 
@@ -778,7 +857,7 @@ fn a_failed_checkpoint_does_not_end_the_recording() {
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
     let ended = recording.stop().expect(0);
     assert_eq!(
-        ended.err.matches("warning: a checkpoint failed").count(),
+        ended.err.matches("A checkpoint failed").count(),
         1,
         "{ended:?}"
     );
@@ -787,6 +866,5 @@ fn a_failed_checkpoint_does_not_end_the_recording() {
         (&report["failed_saves"], &report["state"]),
         (&json!(1), &json!("complete"))
     );
-    assert!(ended.out.contains("1 save failed"), "{}", ended.out);
     assert!(report["samples"]["taken"].as_u64().unwrap() > 200);
 }

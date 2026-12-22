@@ -21,45 +21,26 @@ use clap::{ArgAction, CommandFactory, Parser, Subcommand, value_parser};
 use jiff::tz::TimeZone;
 
 use record::{FAILED, OK, Options, USAGE};
-use report::{View, print_error, print_lines, print_out};
+use report::{print_error, print_lines, print_out, say};
 
-const USAGE_LINES: &str = "process-analyzer PID [--duration TIME] [--interval TIME] [--label TEXT]
-                            [--output FILE] [--quiet]
-       process-analyzer report list
-       process-analyzer report last [--json]
-       process-analyzer report ID|PATH [--json]
-       process-analyzer --help | --version";
+const USAGE_LINES: &str = "pa PID [--duration TIME] [--interval TIME] [--label TEXT]
+              [--output FILE] [--quiet]
+       pa report list
+       pa report last [--json]
+       pa report ID|PATH [--json]
+       pa --help | --version";
 
 const AFTER_HELP: &str = "\
-TIME is a whole number followed by ms, s, m or h, such as 500ms or 10m.
-
-Without --duration, the recording continues until Ctrl+C or until the process
-exits. A report is always saved. A second Ctrl+C stops at once, without saving
-anything more.
-
-Where reports are saved:
-  ~/.local/share/process-analyzer/reports/
-  This folder is fixed. XDG_DATA_HOME is deliberately ignored, so that all your
-  reports stay in one place. Use --output to save one somewhere else.
-  Nothing is deleted automatically.
-
-Privacy:
-  Reports are private: they stay on this computer, readable only by you.
-  Your --label is stored in the report.
-  Summaries are not sanitized. They contain names, paths and your label, so
-  read one before you share it.
-
-Exit status:
-  0  the report was saved
-  1  something failed, or the recording was stopped before it began
-  2  invalid usage
-  3  the process could not be observed";
+TIME is a number and a unit, such as 500ms, 10s, 5m or 2h.
+Reports are saved in ~/.local/share/process-analyzer/reports/
+They are private. Summaries are not sanitized, so read one before you share it.";
 
 #[derive(Parser)]
 #[command(
     name = "process-analyzer",
     version,
-    about = "Records one running process and always leaves a saved report behind.",
+    about = "Records one running process and saves a report.",
+    help_template = "{about}\n\n{usage-heading} {usage}\n\nOptions:\n{options}{after-help}",
     override_usage = USAGE_LINES,
     after_help = AFTER_HELP,
     disable_help_flag = true,
@@ -73,7 +54,7 @@ struct Cli {
     #[arg(value_name = "PID", required = true, value_parser = value_parser!(u32).range(1..=i64::from(i32::MAX)))]
     pid: Option<u32>,
 
-    /// Stop after this time, which must be at least one interval
+    /// Stop after this time
     #[arg(long, value_name = "TIME", value_parser = parse_time)]
     duration: Option<u64>,
 
@@ -81,15 +62,15 @@ struct Cli {
     #[arg(long, value_name = "TIME", default_value = "1s", value_parser = parse_interval)]
     interval: u64,
 
-    /// A name for this recording, stored in the report
+    /// A name for this recording
     #[arg(long, value_name = "TEXT")]
     label: Option<OsString>,
 
-    /// Save the report here instead. The file must not exist yet
+    /// Save the report here instead
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// Hide the status line and the startup messages
+    /// Hide the live panel
     #[arg(long)]
     quiet: bool,
 
@@ -108,9 +89,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// List or show saved reports
-    #[command(override_usage = "process-analyzer report list
-       process-analyzer report last [--json]
-       process-analyzer report ID|PATH [--json]")]
+    #[command(override_usage = "pa report list
+       pa report last [--json]
+       pa report ID|PATH [--json]")]
     Report {
         /// `list`, `last`, the beginning of an ID, or a path. Anything with a
         /// `/` or ending in `.json` is a path
@@ -190,8 +171,7 @@ fn main() -> ExitCode {
     };
 
     if rustix::process::geteuid().is_root() || rustix::process::getuid().is_root() {
-        print_error("error: recording as root, for example with sudo, is not available yet.");
-        print_error("Run process-analyzer as an ordinary user.");
+        say("running as root or with sudo is not supported yet.");
         return ExitCode::from(USAGE);
     }
 
@@ -210,28 +190,15 @@ fn main() -> ExitCode {
     })
 }
 
-impl View {
-    pub fn here(running: bool, saved: bool) -> View {
-        let home = store::home().ok();
-        View {
-            tz: TimeZone::system(),
-            home: home.map(|home| linux::text(home.as_os_str().as_bytes())),
-            running,
-            saved,
-        }
-    }
-}
-
 fn show_report(which: &OsStr, json: bool) -> u8 {
     let opened = store::find(which).and_then(|path| store::open(&path));
     match opened {
         Ok((_, text)) if json => print_out(&report::escape_json(&text)),
         Ok((report, _)) => {
-            let running = store::is_live(&report);
-            print_lines(&report.summary(&View::here(running, true)));
+            report::print_summary(&report, store::is_live(&report), true);
         }
         Err(error) => {
-            print_error(&format!("error: {error}"));
+            say(&error);
             return FAILED;
         }
     }
@@ -242,12 +209,12 @@ fn list_reports() -> u8 {
     let (entries, problems) = match store::history("") {
         Ok(found) => found,
         Err(error) => {
-            print_error(&format!("error: {error}"));
+            say(&error);
             return FAILED;
         }
     };
     for problem in problems {
-        print_error(&format!("warning: {problem}"));
+        say(&problem);
     }
     if entries.is_empty() {
         print_lines(&["There are no saved reports yet.".into()]);
@@ -292,7 +259,7 @@ mod tests {
 
     fn parsed(line: &str) -> Result<Cli, ErrorKind> {
         let args = line.split(' ').map(OsString::from);
-        parse(std::iter::once("process-analyzer".into()).chain(args)).map_err(|error| error.kind())
+        parse(std::iter::once("pa".into()).chain(args)).map_err(|error| error.kind())
     }
 
     #[test]

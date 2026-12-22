@@ -19,6 +19,15 @@ use serde_json::json;
 /// An ordinary user inside the namespace.
 const USER: u32 = 1000;
 
+/// Starts a target as that user. One of root's would be protected.
+fn users(command: &mut Command) -> Target {
+    Target::new(command.uid(USER).gid(USER).current_dir("/"))
+}
+
+fn users_idle() -> Target {
+    users(Command::new("sh").args(["-c", "echo ready; read x"]))
+}
+
 /// A home for that user, with a copy of the program. The user cannot reach the
 /// build folder. The size limits the disk that holds the home.
 struct Place {
@@ -47,7 +56,7 @@ impl Place {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let program = path.join("process-analyzer");
+        let program = path.join("pa");
         copy_program(PROGRAM.as_ref(), &program);
         let home = path.join("home");
         fs::create_dir(&home).unwrap();
@@ -108,7 +117,8 @@ fn root_is_refused() {
     ] {
         let refused = run(args).expect(2);
         assert!(
-            refused.err.contains("not available yet") && refused.out.is_empty(),
+            refused.err == "Running as root or with sudo is not supported yet.\n"
+                && refused.out.is_empty(),
             "{refused:?}"
         );
     }
@@ -143,7 +153,7 @@ fn hidden_processes_have_their_own_messages() {
     for hidepid in [1, 2, 4] {
         let hidden = place.with_hidden_processes(hidepid, target.id()).expect(3);
         assert!(
-            hidden.err.contains("hides it from you"),
+            hidden.err.contains(" is protected. It needs sudo"),
             "hidepid={hidepid}: {hidden:?}"
         );
         let hidden = place.with_hidden_processes(hidepid, thread).expect(3);
@@ -153,7 +163,7 @@ fn hidden_processes_have_their_own_messages() {
         );
         let absent = place.with_hidden_processes(hidepid, 4_000_000).expect(3);
         assert!(
-            absent.err.contains("there is no process"),
+            absent.err.contains("There is no process"),
             "hidepid={hidepid}: {absent:?}"
         );
     }
@@ -164,7 +174,7 @@ fn hidden_processes_have_their_own_messages() {
 #[ignore = "needs a private user namespace"]
 fn a_reused_pid_adds_nothing() {
     let place = Place::new("reuse", "8m");
-    let mut target = Target::idle();
+    let mut target = users_idle();
     let pid = target.id();
     let original = start_ticks(pid);
     let mut command = place.as_user();
@@ -183,7 +193,9 @@ fn a_reused_pid_adds_nothing() {
     target.collect();
     let other = wait_for("the PID is reused", || {
         fs::write("/proc/sys/kernel/ns_last_pid", (pid - 1).to_string()).unwrap();
-        let other = Target::python("print(bytearray(50 << 20)[0], flush=True); input()");
+        // Readable too, so only its identity can keep it out.
+        let script = "print(bytearray(50 << 20)[0], flush=True); input()";
+        let other = users(Command::new("python3").args(["-c", script]));
         (other.id() == pid).then_some(other)
     });
     assert_ne!(start_ticks(pid), original);
@@ -202,13 +214,9 @@ fn a_reused_pid_adds_nothing() {
         rss.len() >= 4 && rss.iter().all(|rss| rss.as_u64().unwrap() < 20 << 20),
         "{rss:?}"
     );
-    // The user may not read root's storage I/O. Another program or name, or a
-    // counter that went down, would come from the new process.
-    let events = report["events"].as_array().unwrap();
-    assert!(
-        events.iter().all(|event| event["kind"] == "gap"),
-        "{events:?}"
-    );
+    // Another program or name, or a counter that went down, would come from
+    // the new process.
+    assert_eq!(report["events"], json!([]));
     drop(other);
 }
 
@@ -216,7 +224,7 @@ fn a_reused_pid_adds_nothing() {
 #[ignore = "needs a private user namespace"]
 fn a_full_disk_keeps_the_previous_checkpoint() {
     let place = Place::new("full", "1m");
-    let target = Target::idle();
+    let target = users_idle();
     let mut command = place.as_user();
     command.args([&target.id().to_string(), "--interval", "100ms"]);
     let analyzer = command
@@ -236,7 +244,7 @@ fn a_full_disk_keeps_the_previous_checkpoint() {
         ended.err.contains("No space left on device") && ended.err.contains("remains: "),
         "{ended:?}"
     );
-    assert!(ended.out.starts_with("NOT SAVED: "));
+    assert!(ended.out.ends_with("\n  Not saved\n"), "{}", ended.out);
     assert_eq!(fs::read(&path).unwrap(), checkpoint);
     assert_eq!(
         place.home.files().len(),

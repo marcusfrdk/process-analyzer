@@ -11,7 +11,7 @@ use rustix::fs::{CWD, FileType, Mode, OFlags};
 use rustix::process::{Pid, Signal};
 use serde_json::Value;
 
-pub const PROGRAM: &str = env!("CARGO_BIN_EXE_process-analyzer");
+pub const PROGRAM: &str = env!("CARGO_BIN_EXE_pa");
 
 /// Waits for something that should happen soon, and fails if it does not.
 pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {

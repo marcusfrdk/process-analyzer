@@ -413,9 +413,7 @@ pub fn find(wanted: &OsStr) -> Result<PathBuf, String> {
     let unreadable = || match problems.first() {
         Some(problem) => problem.clone(),
         None if text == "last" => "there are no saved reports yet.".into(),
-        None => format!(
-            "no saved report has an ID that begins with {text}. Try: process-analyzer report list"
-        ),
+        None => format!("no saved report has an ID that begins with {text}. Try: pa report list"),
     };
     if text == "last" {
         return entries

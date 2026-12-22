@@ -14,29 +14,19 @@ use serde_json::json;
 fn exit_codes_and_signals_are_reported() {
     // The analyzer is not the parent of any of these.
     for (name, ending, exit, text) in [
-        (
-            "code",
-            "exit 3",
-            json!({"code": 3}),
-            "target exited with code 3",
-        ),
-        (
-            "zero",
-            "exit 0",
-            json!({"code": 0}),
-            "target exited with code 0",
-        ),
+        ("code", "exit 3", json!({"code": 3}), "Exited with code 3"),
+        ("zero", "exit 0", json!({"code": 0}), "Exited with code 0"),
         (
             "segv",
             "kill -SEGV $$",
             json!({"signal": 11}),
-            "target was killed by signal 11 (SIGSEGV)",
+            "Killed by SIGSEGV",
         ),
         (
             "kill",
             "kill -KILL $$",
             json!({"signal": 9}),
-            "target was killed by signal 9 (SIGKILL)",
+            "Killed by SIGKILL",
         ),
     ] {
         let home = Home::new(&format!("exit-{name}"));
@@ -50,8 +40,11 @@ fn exit_codes_and_signals_are_reported() {
             report["stop"],
             json!({"reason": "target_exited", "exit": exit})
         );
-        let expected = format!("Ended         {text}, reported by the kernel\n");
-        assert!(ended.out.contains(&expected), "{}", ended.out);
+        assert!(
+            ended.out.ends_with(&format!("\n\n  {text}\n")),
+            "{}",
+            ended.out
+        );
     }
 }
 

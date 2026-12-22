@@ -103,14 +103,14 @@ fn help_and_version_go_to_standard_output() {
     assert!(help.err.is_empty());
     for text in [
         "~/.local/share/process-analyzer/reports/",
-        "XDG_DATA_HOME is deliberately ignored",
-        "Reports are private",
-        "--label is stored in the report",
+        "They are private.",
         "Summaries are not sanitized",
         "--output",
     ] {
         assert!(help.out.contains(text), "{text}");
     }
+    assert!(help.out.lines().count() <= 24, "{}", help.out);
+    assert!(help.out.lines().all(|line| line.chars().count() <= 80));
     let version = ended(home.run(&["--version"])).expect(0);
     assert_eq!(
         version.out,
@@ -129,14 +129,8 @@ fn streams_and_messages() {
     let path = home.report_path().unwrap();
     let path = path.to_str().unwrap();
     let id = home.report()["id"].as_str().unwrap().to_string();
-    let lines: Vec<_> = recorded.err.lines().collect();
-    assert!(lines[0].contains(&id));
-    assert_eq!(lines[1], format!("Report: {path}"));
-    assert_eq!(lines[2], "Access: full");
-    assert_eq!(lines.last().unwrap(), &format!("Report saved: {path}"));
-    assert_eq!(recorded.err.matches("Access").count(), 1);
-    // Standard error is not a terminal, so there is no status line.
-    assert!(!recorded.err.contains('\r') && !recorded.err.contains('\x1b'));
+    // Standard error is not a terminal, so there is no panel.
+    assert_eq!(recorded.err, format!("Saved {path}\n"));
 
     // The report is in the fixed folder, although XDG_DATA_HOME is set.
     assert!(path.ends_with(&format!("/.local/share/process-analyzer/reports/{id}.json")));
@@ -150,7 +144,12 @@ fn streams_and_messages() {
     assert!(!stat.contains(") Z ") && !stat.contains(") T "), "{stat}");
 
     // Standard output is exactly the summary, which also comes back later.
-    assert!(recorded.out.contains(&id) && !recorded.out.contains(path));
+    assert!(
+        recorded.out.starts_with(&format!("sh {pid}  ")),
+        "{recorded:?}"
+    );
+    assert!(!recorded.out.contains('/') || !recorded.out.contains(path));
+    assert!(!recorded.out.contains('\x1b'));
     let opened = ended(home.run(&["report", "last"])).expect(0);
     assert_eq!((opened.out, opened.err), (recorded.out, String::new()));
 
@@ -163,12 +162,13 @@ fn streams_and_messages() {
         .unwrap();
     let elsewhere = ended(elsewhere).expect(0).out;
     let here = ended(home.run(&["report", &id])).out;
-    let facts = |text: &str| -> Vec<String> {
-        let times = |line: &&str| !line.starts_with("Process ") && !line.starts_with("Recorded ");
-        text.lines().filter(times).map(String::from).collect()
+    let split = |text: &str| {
+        let (header, rest) = text.split_once('\n').unwrap();
+        (header.to_string(), rest.to_string())
     };
-    assert_ne!(elsewhere, here);
-    assert_eq!(facts(&elsewhere), facts(&here));
+    let ((there, elsewhere), (here, facts)) = (split(&elsewhere), split(&here));
+    assert_ne!(there, here);
+    assert_eq!(elsewhere, facts);
 
     // `--json` prints the same data as the file.
     let json = ended(home.run(&["report", "last", "--json"])).expect(0);
@@ -177,7 +177,7 @@ fn streams_and_messages() {
         home.report()
     );
     let missing = ended(home.run(&["report", "2000"])).expect(1);
-    assert!(missing.out.is_empty() && missing.err.starts_with("error: no saved report"));
+    assert!(missing.out.is_empty() && missing.err.starts_with("No saved report"));
 }
 
 #[test]
@@ -195,8 +195,22 @@ fn quiet_prints_one_line_and_the_summary() {
     ]))
     .expect(0);
     let path = home.report_path().unwrap();
-    assert_eq!(ended.err, format!("Report saved: {}\n", path.display()));
-    assert!(ended.out.contains("the requested duration was reached"));
+    assert_eq!(ended.err, format!("Saved {}\n", path.display()));
+    let rows = [
+        "CPU",
+        "Memory",
+        "Swap",
+        "Threads",
+        "Descriptors",
+        "Read",
+        "Write",
+    ];
+    let labels: Vec<_> = ended.out.lines().skip(3).collect();
+    // Nothing happened, so nothing follows the rows.
+    assert_eq!(labels.len(), rows.len(), "{}", ended.out);
+    for (line, row) in labels.iter().zip(rows) {
+        assert!(line.trim_start().starts_with(row), "{line}");
+    }
 }
 
 #[test]
@@ -210,11 +224,11 @@ fn quiet_still_reports_a_failed_save() {
     let path = home.report_path().unwrap();
     assert_eq!(ended.err.lines().count(), 1);
     assert!(
-        ended.err.starts_with("error: the final save failed: "),
+        ended.err.starts_with("The report could not be saved: "),
         "{ended:?}"
     );
     assert!(ended.err.contains("remains: ") && ended.err.contains(path.to_str().unwrap()));
-    assert!(ended.out.starts_with("NOT SAVED: ") && ended.out.contains("stopped with Ctrl+C"));
+    assert!(ended.out.ends_with("\n\n  Not saved\n"), "{}", ended.out);
     assert_eq!(home.report(), before);
 }
 
@@ -232,10 +246,21 @@ fn a_target_that_cannot_be_observed_exits_with_3() {
     });
     let pid = target.id().to_string();
     let exited = ended(home.run(&[&pid])).expect(3);
-    assert!(exited.err.contains("has already exited"), "{exited:?}");
+    assert_eq!(exited.err, format!("{pid} has already exited.\n"));
     target.collect();
     let absent = ended(home.run(&[&pid])).expect(3);
-    assert!(absent.err.contains("there is no process"), "{absent:?}");
+    assert_eq!(absent.err, format!("There is no process {pid}.\n"));
+
+    // PID 1 belongs to root, and PID 2 is a kernel thread.
+    for pid in ["1", "2"] {
+        let name = fs::read_to_string(format!("/proc/{pid}/comm"));
+        if pid == "2" && !name.is_ok_and(|name| name == "kthreadd\n") {
+            continue; // There are no kernel threads in a container.
+        }
+        let protected = ended(home.run(&[pid, "--duration", "1s"])).expect(3);
+        let line = format!("{pid} is protected. It needs sudo, which is not supported yet.\n");
+        assert_eq!((protected.err, protected.out), (line, String::new()));
+    }
 
     let (tell, told) = std::sync::mpsc::channel();
     let (finish, finished) = std::sync::mpsc::channel::<()>();
@@ -243,19 +268,10 @@ fn a_target_that_cannot_be_observed_exits_with_3() {
         tell.send(rustix::thread::gettid().as_raw_pid()).unwrap();
         let _ = finished.recv();
     });
-    let thread = ended(home.run(&[&told.recv().unwrap().to_string()])).expect(3);
+    let id = told.recv().unwrap();
+    let thread = ended(home.run(&[&id.to_string()])).expect(3);
     let owner = std::process::id();
-    assert!(
-        thread
-            .err
-            .contains(&format!("is a thread of process {owner} (")),
-        "{thread:?}"
-    );
-    assert!(
-        thread
-            .err
-            .ends_with(&format!("Run: process-analyzer {owner}\n"))
-    );
+    assert_eq!(thread.err, format!("{id} is a thread. Use {owner}.\n"));
     drop(finish);
     worker.join().unwrap();
     // Nothing was even created.
@@ -273,6 +289,7 @@ fn an_unwritable_folder_stops_the_tool_before_the_first_sample() {
         ended.err.contains("Permission denied") && ended.err.contains("--output FILE"),
         "{ended:?}"
     );
+    assert_eq!(ended.err.lines().count(), 1, "{ended:?}");
     assert!(ended.out.is_empty() && home.files().is_empty());
 }
 
@@ -411,23 +428,16 @@ fn reports_are_found_by_name_and_by_path() {
     }
 
     let opens = |wanted: &str, id: &str| {
-        let ended = ended(
-            home.command()
-                .current_dir(home.reports())
-                .args(["report", wanted])
-                .output()
-                .unwrap(),
-        );
-        let ended = ended.expect(0);
-        assert!(
-            ended
-                .out
-                .lines()
-                .next()
-                .unwrap()
-                .ends_with(&format!("recording {id}")),
-            "{wanted}: {ended:?}"
-        );
+        let run = |args: &[&str]| {
+            let mut command = home.command();
+            let command = command.current_dir(home.reports()).args(args);
+            ended(command.output().unwrap()).expect(0).out
+        };
+        let json = run(&["report", wanted, "--json"]);
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["id"], id, "{wanted}");
+        let label = json["settings"]["label"].as_str().unwrap();
+        assert!(run(&["report", wanted]).starts_with(&format!("{label}  sh ")));
     };
     opens("last", "20370101T000000Z-7-10");
     opens("2036", "20360101T000000Z-7");
@@ -521,7 +531,9 @@ fn hostile_text_never_reaches_the_terminal() {
     let recorded = ended(home.run(&args)).expect(0);
     safe(&recorded);
     assert!(
-        recorded.out.contains(r"a\u{1b}[2J)\n\xffb (PID"),
+        recorded
+            .out
+            .contains(&format!(r"a\u{{1b}}[2J)\n\xffb {pid}")),
         "{}",
         recorded.out
     );
@@ -549,7 +561,9 @@ fn hostile_text_never_reaches_the_terminal() {
     ] {
         let refused = ended(home.run(args)).expect(code);
         safe(&refused);
-        assert!(refused.err.starts_with("error: "), "{refused:?}");
+        // Only invalid usage takes more than one line.
+        let lines = refused.err.lines().count();
+        assert!(lines == 1 || (code == 2 && lines > 1), "{refused:?}");
     }
     // Bytes that are not text at all.
     let bytes = std::ffi::OsStr::from_bytes(b"\xff\xfe");

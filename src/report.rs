@@ -1,17 +1,18 @@
-//! The saved format and the printed summary.
+//! The saved format, the live panel and the summary.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
+use std::os::fd::AsFd;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::linux::{Exit, NoExit};
+use crate::linux::Exit;
 use crate::timeline::{
-    Child, Event, Exe, METRICS, Metric, NameOrigin, Peak, Point, Reading, Reason, Recorder, Slot,
-    Stat, Values,
+    Child, Event, Exe, METRICS, Metric, Peak, Point, Reading, Reason, Recorder, SLOTS, Slot, Stat,
+    Values,
 };
 
 pub const SCHEMA_VERSION: u64 = 1;
@@ -89,6 +90,7 @@ pub enum StopReason {
     Hangup,
     TargetExited,
     IdentityLost,
+    Protected,
     AnalyzerError,
 }
 
@@ -151,13 +153,6 @@ pub struct Samples {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Level {
-    Full,
-    Partial,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum Access {
     Available,
     PartlyAvailable,
@@ -172,7 +167,6 @@ pub struct MetricCoverage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Coverage {
-    pub level: Level,
     pub metrics: BTreeMap<Name, MetricCoverage>,
 }
 
@@ -591,13 +585,9 @@ fn timeline_slot(slot: &Slot, width_ms: u64, host: bool) -> TimelineSlot {
 
 fn coverage(recorder: &Recorder, target: &Target) -> Coverage {
     let mut metrics: BTreeMap<Name, MetricCoverage> = BTreeMap::new();
-    let mut level = Level::Full;
     for metric in METRICS {
         let track = recorder.track(metric);
         let missing = track.total.missing();
-        if metric.is_activity() && missing.keys().any(|reason| *reason != Reason::Unsupported) {
-            level = Level::Partial;
-        }
         metrics.insert(
             metric.raw_name().into(),
             coverage_of(track.readings, missing),
@@ -615,7 +605,7 @@ fn coverage(recorder: &Recorder, target: &Target) -> Coverage {
         "control_group".into(),
         coverage_of(readings, missing.into_iter().collect()),
     );
-    Coverage { level, metrics }
+    Coverage { metrics }
 }
 
 // ------------------------------------------------------------ safe printing
@@ -672,74 +662,24 @@ pub fn print_error(line: &str) {
     let _ = writeln!(std::io::stderr(), "{}", escape(line));
 }
 
-// -------------------------------------------------------------- the summary
-
-/// What a summary needs besides the report.
-pub struct View {
-    pub tz: TimeZone,
-    pub home: Option<String>,
-    /// Whether the process that writes the report is running.
-    pub running: bool,
-    pub saved: bool,
+/// Prints a message about what happened, as a sentence.
+pub fn say(message: &str) {
+    let mut rest = message.chars();
+    let first = rest.next().into_iter().flat_map(char::to_uppercase);
+    print_error(&first.chain(rest).collect::<String>());
 }
 
-pub fn explain(reason: Reason) -> &'static str {
-    match reason {
-        Reason::Denied => "permission denied",
-        Reason::Unsupported => "not supported by this kernel",
-        Reason::Failed => "could not be read",
-        Reason::MainThreadExited => "the main thread has ended",
-    }
-}
+// --------------------------------------------------------- figures as text
 
-fn explain_all(missing: &BTreeMap<Reason, u64>) -> String {
-    let reasons: Vec<_> = missing.keys().map(|reason| explain(*reason)).collect();
-    match reasons.is_empty() {
-        true => "not read".into(),
-        false => reasons.join(", "),
-    }
-}
-
-/// Shortens the home folder at the start of a path.
-pub fn shorten(path: &str, home: Option<&str>) -> String {
-    let inside = home
-        .filter(|home| home.len() > 1)
-        .and_then(|home| path.strip_prefix(home.trim_end_matches('/')))
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
-    match inside {
-        Some(rest) => format!("~{rest}"),
-        None => path.into(),
-    }
-}
-
-pub fn bytes(value: f64) -> String {
-    let mut value = value;
-    let mut unit = "B";
-    for larger in ["KiB", "MiB", "GiB", "TiB"] {
-        if value < 1024.0 {
-            break;
-        }
-        value /= 1024.0;
-        unit = larger;
-    }
-    match value {
-        0.0 => "0".into(),
-        _ if unit == "B" || value >= 9.95 => format!("{value:.0} {unit}"),
-        _ => format!("{value:.1} {unit}"),
-    }
-}
-
-pub fn percent(value: f64) -> String {
-    match value {
-        0.0 => "0%".into(),
-        _ if value < 0.995 => format!("{value:.2}%"),
-        _ if value < 9.95 && value.fract() != 0.0 => format!("{value:.1}%"),
-        _ => format!("{value:.0}%"),
-    }
-}
-
-/// A count with thousands separators.
+/// A plain number. One that is too small to show is not shown as zero.
 pub fn count(value: f64) -> String {
+    if value > 0.0 && value < 0.05 {
+        return "<0.1".into();
+    }
+    if value < 9.95 {
+        let text = format!("{value:.1}");
+        return text.strip_suffix(".0").unwrap_or(&text).into();
+    }
     let digits = format!("{value:.0}");
     let mut text = String::new();
     for (i, digit) in digits.chars().enumerate() {
@@ -751,122 +691,387 @@ pub fn count(value: f64) -> String {
     text
 }
 
-pub fn offset(ms: u64) -> String {
+pub fn percent(value: f64) -> String {
+    count(value) + "%"
+}
+
+pub fn bytes(value: f64) -> String {
+    let mut value = value;
+    let mut unit = "B";
+    for larger in ["KiB", "MiB", "GiB", "TiB"] {
+        // Three digits at most, so that every size fits its column.
+        if value < 999.5 {
+            break;
+        }
+        value /= 1024.0;
+        unit = larger;
+    }
+    match value {
+        0.0 => "0".into(),
+        _ if value < 0.5 => format!("<1 {unit}"),
+        _ if unit == "B" || value >= 9.95 => format!("{value:.0} {unit}"),
+        _ => format!("{value:.1} {unit}"),
+    }
+}
+
+fn rate(value: f64) -> String {
+    match bytes(value).as_str() {
+        "0" => "0".into(),
+        text => format!("{text}/s"),
+    }
+}
+
+/// A moment in the recording, such as `0:12:40`.
+pub fn clock(ms: u64) -> String {
     let s = ms / 1000;
-    format!("+{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
 pub fn length(ms: u64) -> String {
     let s = ms / 1000;
-    match s {
-        _ if ms < 60_000 && !ms.is_multiple_of(1000) => format!("{:.1} s", ms as f64 / 1000.0),
-        0..60 => format!("{s} s"),
-        60..3600 => format!("{} min {} s", s / 60, s % 60),
-        _ => format!("{} h {} min {} s", s / 3600, s / 60 % 60, s % 60),
+    if s < 60 {
+        return format!("{} s", (ms as f64 / 100.0).round() / 10.0);
     }
-}
-
-/// A width of time in seconds only, so that different widths compare easily.
-fn seconds(ms: u64) -> String {
-    format!("{} s", ms as f64 / 1000.0)
+    let parts = [(s / 3600, "h"), (s / 60 % 60, "min"), (s % 60, "s")];
+    let parts = parts.into_iter().filter(|(n, _)| *n > 0);
+    let parts: Vec<_> = parts.map(|(n, unit)| format!("{n} {unit}")).collect();
+    parts.join(" ")
 }
 
 fn plural(count: u64, one: &str, many: &str) -> String {
     match count {
-        0 => format!("no {many}"),
         1 => format!("1 {one}"),
         _ => format!("{count} {many}"),
     }
 }
 
-/// First, last and highest value of a snapshot metric.
-fn change_over_time(total: &Total, highest: &str, show: fn(f64) -> String) -> String {
-    let (Some(first), Some(last), Some(min), Some(max)) =
-        (total.first, total.last, total.min, total.max)
-    else {
-        return format!("unavailable: {}", explain_all(&total.missing));
-    };
-    let mut text = match min.value.0 == max.value.0 {
-        true => show(last.value.0),
-        false => format!(
-            "{} -> {}   {highest} {} at {}",
-            show(first.value.0),
-            show(last.value.0),
-            show(max.value.0),
-            offset(max.at_ms)
-        ),
-    };
-    text.push_str(&gap_note(total));
-    text
+// ------------------------------------------------- the panel and the summary
+
+/// Its label, where it comes from, and how a value is shown.
+type RowKind = (&'static str, Metric, fn(f64) -> String);
+/// The rows of the panel and the summary, in this order.
+const ROWS: [RowKind; 7] = [
+    ("CPU", Metric::Cpu, percent),
+    ("Memory", Metric::Rss, bytes),
+    ("Swap", Metric::Swap, bytes),
+    ("Threads", Metric::Threads, count),
+    ("Descriptors", Metric::Descriptors, count),
+    ("Read", Metric::ReadBytes, rate),
+    ("Write", Metric::WriteBytes, rate),
+];
+/// Columns for a label, and for each figure including the space before it.
+const COLUMN: usize = 11;
+/// Lines do not get longer than this, however wide the terminal is.
+const WIDEST: usize = 100;
+/// A chart narrower than this says nothing.
+const NARROWEST_CHART: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Style {
+    Plain,
+    Bold,
+    Dim,
+    Chart,
+    Alert,
 }
 
-fn gap_note(total: &Total) -> String {
-    match total.gaps.count {
-        0 => String::new(),
-        n => format!(
-            "   ({}, {}: {})",
-            plural(n, "gap", "gaps"),
-            length(total.gaps.total_ms),
-            explain_all(&total.missing)
-        ),
+/// One line to print, in parts that can look different.
+#[derive(Clone, Debug, Default)]
+pub struct Line(Vec<(Style, String)>);
+
+impl Line {
+    fn new(style: Style, text: impl Into<String>) -> Line {
+        Line(vec![(style, text.into())])
+    }
+
+    fn add(&mut self, style: Style, text: impl Into<String>) {
+        self.0.push((style, text.into()));
+    }
+
+    /// The columns that this line takes in a terminal.
+    pub fn width(&self) -> usize {
+        self.0.iter().map(|(_, part)| columns(part)).sum()
+    }
+
+    /// Every part is escaped, so no other codes than these reach the terminal.
+    pub fn text(&self, color: bool) -> String {
+        let mut text = String::new();
+        for (style, part) in &self.0 {
+            let code = match style {
+                Style::Bold => "1",
+                Style::Dim => "2",
+                Style::Chart => "36",
+                Style::Alert => "31",
+                Style::Plain => "",
+            };
+            match color && !code.is_empty() {
+                true => text += &format!("\x1b[{code}m{}\x1b[0m", escape(part)),
+                false => text += &escape(part),
+            }
+        }
+        text
     }
 }
 
-/// Why a counter has no rate.
-fn no_rate(total: &Total, samples: u64) -> String {
-    let failed = total
-        .missing
-        .values()
-        .fold(0u64, |sum, n| sum.saturating_add(*n));
-    if failed >= samples {
-        format!("unavailable: {}", explain_all(&total.missing))
-    } else if samples < 2 {
-        format!("not enough samples ({samples} taken; at least 2 needed)")
-    } else {
-        format!("not enough neighbouring readings{}", gap_note(total))
+/// Columns that text takes in a terminal. Letters of East Asian scripts and
+/// emoji take two. Counting too many only makes a line shorter.
+fn columns(text: &str) -> usize {
+    let is_wide = |c: char| matches!(c, '\u{1100}'..='\u{115f}' | '\u{2e80}'..);
+    text.chars().map(|c| 1 + usize::from(is_wide(c))).sum()
+}
+
+/// Cuts text that is too wide, and shows that it did.
+fn fit(text: &str, room: usize) -> String {
+    if columns(text) <= room {
+        return text.into();
+    }
+    let mut short = String::new();
+    for c in text.chars() {
+        if columns(&short) + columns(c.encode_utf8(&mut [0; 4])) + 1 > room {
+            break;
+        }
+        short.push(c);
+    }
+    short + "…"
+}
+
+/// Columns and rows, if this is a terminal.
+pub fn terminal_size(stream: impl IsTerminal + AsFd) -> Option<(usize, usize)> {
+    if !stream.is_terminal() {
+        return None;
+    }
+    // A terminal that does not know its size says 0.
+    let size = rustix::termios::tcgetwinsize(stream).ok();
+    let size = size.filter(|size| size.ws_col > 0 && size.ws_row > 0);
+    Some(size.map_or((80, 24), |size| (size.ws_col.into(), size.ws_row.into())))
+}
+
+pub fn wants_color() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+}
+
+/// The target on the left, and times on the right if they fit there.
+fn header(label: Option<&str>, name: &str, pid: u32, right: String, width: usize) -> Vec<Line> {
+    let pid = pid.to_string();
+    let name = fit(&escape(name), width.saturating_sub(pid.len() + 1));
+    let target = format!("{name} {pid}");
+    let label = label.map(escape).filter(|label| !label.is_empty());
+    let label = label.map(|label| fit(&label, width.saturating_sub(columns(&target) + 2)));
+
+    let mut line = Line::default();
+    match label.filter(|label| columns(label) > 1) {
+        Some(label) => {
+            line.add(Style::Bold, label);
+            line.add(Style::Plain, format!("  {target}"));
+        }
+        None => line.add(Style::Bold, target),
+    }
+    let right = Line::new(Style::Dim, right);
+    let used = line.width() + right.width();
+    if used + 2 > width {
+        return vec![line, right];
+    }
+    line.add(Style::Plain, " ".repeat(width - used));
+    line.0.extend(right.0);
+    vec![line]
+}
+
+struct Row {
+    label: &'static str,
+    figures: Vec<String>,
+    /// The highest value of every slot, or nothing if there is no chart.
+    slots: Vec<Option<f64>>,
+    beside: Option<String>,
+}
+
+impl Row {
+    fn new(label: &'static str, figures: Vec<Option<String>>) -> Row {
+        let figures = figures.into_iter();
+        Row {
+            label,
+            figures: figures
+                .map(|figure| figure.unwrap_or("n/a".into()))
+                .collect(),
+            slots: Vec::new(),
+            beside: None,
+        }
+    }
+
+    /// Adds the chart, unless the value never changed. `slots` is how many
+    /// there are from the start until now, with or without a reading.
+    fn chart(
+        &mut self,
+        range: Option<(f64, f64)>,
+        has_failed: bool,
+        found: impl Iterator<Item = (u64, Option<f64>)>,
+        slots: u64,
+    ) {
+        if range.is_none_or(|(min, max)| min == max && !has_failed) {
+            return;
+        }
+        // An opened report can contain anything, so this has a limit.
+        self.slots = vec![None; slots.min(SLOTS as u64) as usize];
+        for (index, highest) in found {
+            let slot = usize::try_from(index).ok();
+            if let Some(slot) = slot.and_then(|index| self.slots.get_mut(index)) {
+                *slot = highest;
+            }
+        }
     }
 }
 
-/// `from_ms` is when the described period began, and `when` names it.
-fn peak_text(peak: &KernelPeak, from_ms: u64, when: &str) -> String {
-    let latest = match &peak.latest_bytes {
-        Reading::Value(latest) => bytes(*latest as f64),
-        Reading::Missing { missing } => {
-            return format!("kernel peak unavailable: {}", explain(*missing));
+/// Draws from zero to the highest value of the row.
+fn draw(slots: &[Option<f64>], columns: usize) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let highest = |slots: &[Option<f64>]| slots.iter().flatten().copied().reduce(f64::max);
+    let top = highest(slots).unwrap_or(0.0);
+    let columns = columns.min(slots.len());
+    let column = |i: usize| {
+        let part = &slots[i * slots.len() / columns..(i + 1) * slots.len() / columns];
+        match highest(part) {
+            Some(value) => BARS[((value / top * 8.0) as usize).min(7)],
+            None => '·',
         }
     };
-    let rose = match peak.rose {
-        Some(true) => "rose",
-        _ => "did not rise",
-    };
-    match peak.since_ms <= from_ms {
-        true => format!("kernel peak {latest}, {rose} {when}"),
-        // Values from before that moment are not comparable.
-        false => format!(
-            "kernel peak {latest}, {rose} since it started again at {}",
-            offset(peak.since_ms)
-        ),
+    (0..columns).map(column).collect()
+}
+
+fn table(heads: &[&str], rows: &[Row], width: usize) -> Vec<Line> {
+    let start = 2 + COLUMN * (1 + rows.first().map_or(0, |row| row.figures.len()));
+    if start > width {
+        // Too narrow for columns.
+        let mut lines = Vec::new();
+        if !heads.is_empty() {
+            lines.push(Line::new(Style::Dim, heads.join(" ")));
+        }
+        for row in rows {
+            let figures = format!("{} {}", row.label, row.figures.join(" "));
+            lines.push(Line::new(Style::Plain, figures));
+            lines.extend(row.beside.iter().map(|text| Line::new(Style::Dim, text)));
+        }
+        return lines;
     }
+
+    // All charts have the same length, because they show the same time.
+    let charted = rows.iter().filter(|row| !row.slots.is_empty());
+    let beside = charted.filter_map(|row| Some(row.beside.as_ref()?.len() + 2));
+    let whole = width.saturating_sub(start + 2);
+    let room = whole.saturating_sub(beside.max().unwrap_or(0));
+    // A long text goes below its row instead of taking the charts away.
+    let room = if room < NARROWEST_CHART { whole } else { room };
+    let mut lines = Vec::new();
+    if !heads.is_empty() {
+        let heads: String = heads
+            .iter()
+            .map(|head| format!("{head:>COLUMN$}"))
+            .collect();
+        lines.push(Line::new(Style::Dim, " ".repeat(2 + COLUMN) + &heads));
+    }
+    for row in rows {
+        let mut line = Line::new(Style::Dim, format!("  {:<COLUMN$}", row.label));
+        for figure in &row.figures {
+            line.add(Style::Plain, format!("{figure:>COLUMN$}"));
+        }
+        if !row.slots.is_empty() && room >= NARROWEST_CHART {
+            line.add(Style::Chart, format!("  {}", draw(&row.slots, room)));
+        }
+        let mut below = None;
+        if let Some(text) = &row.beside {
+            let beside = format!("  {text}");
+            match line.width() + beside.len() <= width {
+                true => line.add(Style::Dim, beside),
+                false => below = Some(Line::new(Style::Dim, format!("    {text}"))),
+            }
+        }
+        lines.push(line);
+        lines.extend(below);
+    }
+    lines
+}
+
+fn soft_limit(limit: Option<f64>) -> String {
+    format!("soft limit {}", limit.map_or("n/a".into(), count))
+}
+
+/// What the terminal shows while recording.
+pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) -> Vec<Line> {
+    let width = columns.min(WIDEST);
+    let latest = recorder.recent.back();
+    let value = |metric: Metric| {
+        let latest = latest?;
+        if metric.is_counter() {
+            // An earlier rate is not the current one.
+            let rate = recorder.track(metric).total.last?;
+            return (rate.at_ms == latest.t_ms).then_some(rate.value);
+        }
+        latest.values[metric as usize].value().map(|v| *v as f64)
+    };
+    let slots = recorder.slots.last().map_or(0, |slot| slot.index + 1);
+    let rows = ROWS.map(|(label, metric, show)| {
+        let stat = &recorder.track(metric).total;
+        let mut row = Row::new(label, vec![value(metric).map(show)]);
+        let found = recorder.slots.iter();
+        let found = found.map(|slot| (slot.index, slot.stats[metric as usize].max));
+        row.chart(
+            stat.min
+                .zip(stat.max)
+                .map(|(min, max)| (min.value, max.value)),
+            !stat.missing().is_empty(),
+            found.map(|(index, max)| (index, max.map(|max| max.value))),
+            slots.max(now_ms / recorder.width_ms + 1),
+        );
+        if metric == Metric::Descriptors && value(metric).is_some() {
+            row.beside = Some(soft_limit(value(Metric::DescriptorLimit)));
+        }
+        row
+    });
+
+    let mut time = clock(now_ms);
+    if let Some(duration_ms) = facts.settings.duration_ms {
+        time += &format!(" / {}", clock(duration_ms));
+    }
+    let name = recorder.name.as_deref().unwrap_or("unknown");
+    let label = facts.settings.label.as_deref();
+    let mut lines = header(label, name, facts.target.pid, time, width);
+    lines.push(Line::default());
+    lines.extend(table(&[], &rows, width));
+    lines
+}
+
+/// Prints a summary to standard output, as it looks best there.
+pub fn print_summary(report: &Report, running: bool, saved: bool) {
+    let size = terminal_size(std::io::stdout());
+    let view = View {
+        tz: TimeZone::system(),
+        running,
+        saved,
+        columns: size.map_or(80, |(columns, _)| columns),
+    };
+    let color = size.is_some() && wants_color();
+    let lines = report.summary(&view).into_iter();
+    print_out(
+        &lines
+            .map(|line| line.text(color) + "\n")
+            .collect::<String>(),
+    );
+}
+
+/// How a summary is shown.
+pub struct View {
+    pub tz: TimeZone,
+    /// Whether the process that writes the report is running.
+    pub running: bool,
+    pub saved: bool,
+    pub columns: usize,
 }
 
 impl Report {
-    fn total(&self, metric: Metric) -> Total {
+    fn total(&self, metric: Metric) -> Option<&Total> {
         let totals = match metric.is_host() {
             true => &self.host.totals,
             false => &self.totals,
         };
-        totals.get(metric.name()).cloned().unwrap_or(Total {
-            n: 0,
-            first: None,
-            last: None,
-            min: None,
-            max: None,
-            mean: None,
-            covered_ms: None,
-            change: None,
-            missing: BTreeMap::new(),
-            gaps: Gaps::default(),
-        })
+        totals.get(metric.name())
     }
 
     /// A report that still says `recording` was interrupted if its writer is
@@ -881,447 +1086,182 @@ impl Report {
     }
 
     pub fn target_name(&self) -> &str {
-        self.target.name.value().map_or("unknown name", |name| name)
+        self.target.name.value().map_or("unknown", |name| name)
     }
 
     pub fn started(&self, tz: &TimeZone) -> String {
         self.started_utc.local(tz, "%Y-%m-%d %H:%M:%S")
     }
 
-    pub fn summary(&self, view: &View) -> Vec<String> {
-        let mut lines = Vec::new();
-        if !view.saved {
-            lines.push("NOT SAVED: the final save failed. See the error message.".into());
-        }
-        let title = self.settings.label.as_deref();
-        let title = title.unwrap_or_else(|| self.target_name());
-        lines.push(format!("{title:<38} recording {}", self.id));
-        lines.push(String::new());
-
-        let mut row = |label: &str, text: String| lines.push(format!("{label:<14}{text}"));
-        let started = self
-            .target
-            .started_utc
-            .local(&view.tz, "%-d %b %Y %H:%M:%S");
-        row(
-            "Process",
-            format!(
-                "{} (PID {}), started {started}",
-                self.target_name(),
-                self.target.pid
-            ),
-        );
-        row(
-            "Executable",
-            match &self.target.exe {
-                Reading::Value(exe) => shorten(&exe.path, view.home.as_deref()),
-                Reading::Missing { missing } => format!("unavailable: {}", explain(*missing)),
-            },
-        );
-        row(
-            "Control group",
-            match &self.target.control_group {
-                Reading::Value(path) if path.len() > 1 => path.trim_start_matches('/').into(),
-                Reading::Value(path) => path.clone(),
-                Reading::Missing { missing } => format!("unavailable: {}", explain(*missing)),
-            },
-        );
-        row("Recorded", self.recorded_text(view));
-        row("Ended", self.ended_text(view));
-        row("Access", self.access_text());
-        row("", String::new());
-
-        let cpu = self.total(Metric::Cpu);
-        row(
-            "CPU",
-            match (cpu.mean, cpu.max, cpu.last) {
-                (Some(mean), Some(max), Some(last)) => format!(
-                    "mean {}   max {} at {}   last {}{}",
-                    percent(mean.0),
-                    percent(max.value.0),
-                    offset(max.at_ms),
-                    percent(last.value.0),
-                    gap_note(&cpu)
-                ),
-                _ => no_rate(&cpu, self.samples.taken),
-            },
-        );
-        if self.programs.len() > 1 {
-            let changes = self.programs.len() as u64 - 1;
-            let changes = plural(changes, "program change", "program changes");
-            row(
-                "Memory (RSS)",
-                format!("shown separately for each program ({changes})"),
+    pub fn summary(&self, view: &View) -> Vec<Line> {
+        let width = view.columns.min(WIDEST);
+        let slot_ms = self.resolution.slot_ms.max(1);
+        let rows = ROWS.map(|(label, metric, show)| {
+            let Some(total) = self.total(metric) else {
+                return Row::new(label, vec![None; 3]);
+            };
+            let point = |at: Option<At>| at.map(|at| at.value.0);
+            let figures = [
+                total.mean.map(|mean| mean.0),
+                point(total.max),
+                point(total.last),
+            ];
+            let mut row = Row::new(label, figures.map(|figure| figure.map(show)).into());
+            row.chart(
+                point(total.min).zip(point(total.max)),
+                !total.missing.is_empty(),
+                self.timeline.iter().map(|slot| {
+                    let figures = slot.figures.get(metric.name());
+                    let highest = figures.and_then(|figures| figures.3);
+                    (slot.start_ms / slot_ms, highest.map(|highest| highest.0))
+                }),
+                self.duration_ms / slot_ms + 1,
             );
-            for program in &self.programs {
-                let from = offset(program.start_ms);
-                let name = program.name.as_deref().unwrap_or("unknown name");
-                let rss = change_over_time(&program.rss_bytes, "highest sample", bytes);
-                let swap = change_over_time(&program.swap_bytes, "max", bytes);
-                let peak = peak_text(&program.kernel_peak, program.start_ms, "in this time");
-                row("", format!("{name}, {from} to {}", offset(program.end_ms)));
-                row("", format!("  RSS {rss}"));
-                row("", format!("  swap {swap}"));
-                row("", format!("  {peak}"));
+            if metric == Metric::Descriptors && total.last.is_some() {
+                let limit = self.total(Metric::DescriptorLimit);
+                row.beside = Some(soft_limit(limit.and_then(|limit| point(limit.last))));
             }
-        } else {
-            let rss = change_over_time(&self.total(Metric::Rss), "highest sample", bytes);
-            row("Memory (RSS)", rss);
-            row("", peak_text(&self.kernel_peak, 0, "during the recording"));
-            row(
-                "Swap",
-                change_over_time(&self.total(Metric::Swap), "max", bytes),
-            );
-        }
-        row(
-            "Threads",
-            change_over_time(&self.total(Metric::Threads), "max", count),
-        );
-        let limit = self.total(Metric::DescriptorLimit);
-        let limit = match limit.last {
-            Some(last) => format!("(soft limit {})", count(last.value.0)),
-            None => format!("(soft limit unavailable: {})", explain_all(&limit.missing)),
-        };
-        let descriptors = change_over_time(&self.total(Metric::Descriptors), "max", count);
-        row("Descriptors", format!("{descriptors}   {limit}"));
-        self.storage_text(&mut row);
-        self.children_text(&mut row);
-        row("", String::new());
+            row
+        });
 
-        let available = self.total(Metric::HostAvailable);
-        let available = match available.min {
-            Some(min) => format!(
-                "lowest available memory {} at {}",
-                bytes(min.value.0),
-                offset(min.at_ms)
-            ),
-            None => format!(
-                "available memory unavailable: {}",
-                explain_all(&available.missing)
-            ),
-        };
-        let kills = self.total(Metric::HostOomKills);
-        let kills = match kills.change {
-            Some(kills) => format!(
-                "{} out-of-memory kills on the whole system",
-                count(kills as f64)
-            ),
-            None => format!(
-                "out-of-memory kills: {}",
-                no_rate(&kills, self.samples.taken)
-            ),
-        };
-        row("Host", format!("{available}; {kills}"));
-
-        let resolution = &self.resolution;
-        let interval = seconds(resolution.interval_ms);
-        let covered = resolution
-            .recent_to_ms
-            .saturating_sub(resolution.recent_from_ms);
-        row(
-            "Detail",
-            format!(
-                "whole recording in {} slots; last {} at {interval}, covering {}",
-                seconds(resolution.slot_ms),
-                plural(self.recent.len() as u64, "sample", "samples"),
-                length(covered)
-            ),
-        );
-        let samples = &self.samples;
-        row(
-            "",
-            format!(
-                "{} skipped, {} late; {}",
-                plural(samples.skipped, "sample", "samples"),
-                samples.late,
-                plural(self.interruptions(), "gap", "gaps")
-            ),
-        );
-        self.events_text(&mut row);
-        row(
-            "Resolution",
-            format!(
-                "CPU steps of {}% (100% = one logical CPU); RSS is approximate",
-                self.system.cpu_resolution_percent.0
-            ),
-        );
-        let analyzer = &self.analyzer;
-        let share = match self.duration_ms {
-            0 => format!("{:.0} ms of CPU", analyzer.cpu_ms.0),
-            ms => format!("{} CPU", percent(analyzer.cpu_ms.0 * 100.0 / ms as f64)),
-        };
-        let memory = match &analyzer.peak_memory_bytes {
-            Reading::Value(peak) => format!("{} peak memory", bytes(*peak as f64)),
-            Reading::Missing { missing } => {
-                format!("peak memory unavailable: {}", explain(*missing))
-            }
-        };
-        let written = bytes(analyzer.report_bytes_written as f64);
-        row(
-            "Analyzer",
-            format!("{share}, {memory}, {written} written; the final save is not included"),
-        );
-        if self.failed_saves > 0 {
-            row("", plural(self.failed_saves, "save failed", "saves failed"));
+        let started = self.started_utc.local(&view.tz, "%-d %b %Y %H:%M");
+        let time = format!("{started} · {}", length(self.duration_ms));
+        let label = self.settings.label.as_deref();
+        let mut lines = header(label, self.target_name(), self.target.pid, time, width);
+        lines.push(Line::default());
+        lines.extend(table(&["mean", "max", "last"], &rows, width));
+        let notes = self.notes(view);
+        if !notes.is_empty() {
+            lines.push(Line::default());
         }
-        while lines.last().is_some_and(|line| line.trim().is_empty()) {
-            lines.pop();
+        for (style, note) in notes {
+            let mut line = Line::new(Style::Plain, "  ");
+            line.add(style, note);
+            lines.push(line);
         }
         lines
-            .iter()
-            .map(|line| line.trim_end().to_string())
-            .collect()
     }
 
-    fn recorded_text(&self, view: &View) -> String {
-        let end = self.ended_utc.unwrap_or(self.saved_utc);
-        let day = |utc: Utc| utc.local(&view.tz, "%-d %b");
-        let format = match day(end) == day(self.started_utc) {
-            true => "%H:%M:%S",
-            false => "%-d %b %H:%M:%S",
-        };
-        let asleep = match self.asleep_ms {
-            0 => String::new(),
-            ms => format!("; {} asleep not counted", length(ms)),
-        };
-        format!(
-            "{} to {} ({}{asleep})",
-            self.started_utc.local(&view.tz, "%-d %b %H:%M:%S"),
-            end.local(&view.tz, format),
-            length(self.duration_ms)
-        )
-    }
-
-    fn ended_text(&self, view: &View) -> String {
-        let saved = self.saved_utc.local(&view.tz, "%-d %b %H:%M:%S");
-        let Some(stop) = &self.stop else {
-            return match view.running {
-                true => format!("still recording; last checkpoint {saved}"),
-                false => format!(
-                    "INTERRUPTED: this report is incomplete. Nothing after its last checkpoint, {saved}, was saved."
-                ),
-            };
-        };
-        match stop.reason {
-            StopReason::Duration => "the requested duration was reached".into(),
-            StopReason::Interrupt => "stopped with Ctrl+C (SIGINT)".into(),
-            StopReason::Terminate => "stopped by a termination signal (SIGTERM)".into(),
-            StopReason::Hangup => "stopped because the terminal was closed (SIGHUP)".into(),
-            StopReason::IdentityLost => {
-                "the original process could no longer be confirmed under this PID".into()
+    /// One short line for everything that a reader has to know besides the
+    /// figures. Usually there is none.
+    fn notes(&self, view: &View) -> Vec<(Style, String)> {
+        let mut notes = Vec::new();
+        let mut alert = |text: String| notes.push((Style::Alert, text));
+        let saved = self.saved_utc.local(&view.tz, "%H:%M:%S");
+        if !view.saved {
+            alert("Not saved".into());
+        }
+        match self.state {
+            State::Recording if view.running => {
+                alert(format!("Still recording, last saved {saved}"))
             }
-            StopReason::AnalyzerError => format!(
-                "process-analyzer failed: {}",
-                stop.detail.as_deref().unwrap_or("no details")
-            ),
-            StopReason::TargetExited => match stop.exit {
-                Some(Exit::Code(code)) => {
-                    format!("target exited with code {code}, reported by the kernel")
-                }
+            State::Recording => alert(format!("Interrupted, last saved {saved}")),
+            State::Incomplete => alert("Incomplete".into()),
+            State::Complete => {}
+        }
+        let stop = self.stop.as_ref();
+        match stop.map(|stop| (stop.reason, stop.exit)) {
+            Some((StopReason::Protected, _)) => alert("Became protected".into()),
+            Some((StopReason::IdentityLost, _)) => alert("Lost track of the process".into()),
+            Some((StopReason::AnalyzerError, _)) => alert("Stopped by an internal error".into()),
+            Some((StopReason::TargetExited, exit)) => match exit {
                 Some(Exit::Signal(signal)) => {
                     let name = signal_hook::low_level::signal_name(signal.into());
-                    let name = name.map(|name| format!(" ({name})")).unwrap_or_default();
-                    format!("target was killed by signal {signal}{name}, reported by the kernel")
+                    let name = name.map_or(format!("signal {signal}"), String::from);
+                    alert(format!("Killed by {name}"));
                 }
-                Some(Exit::Missing(why)) => format!(
-                    "target exited; exit code or signal unavailable: {}",
-                    match why {
-                        NoExit::Unsupported => "not supported by this kernel",
-                        NoExit::Timeout => "the kernel did not supply it within 2 s",
-                        NoExit::Denied => "permission denied",
-                        NoExit::Failed => "could not be read",
-                    }
-                ),
-                None => "target exited".into(),
+                Some(Exit::Code(0)) => notes.push((Style::Plain, "Exited with code 0".into())),
+                Some(Exit::Code(code)) => alert(format!("Exited with code {code}")),
+                Some(Exit::Missing(_)) | None => alert("Exited, cause unknown".into()),
             },
+            _ => {}
         }
-    }
 
-    fn access_text(&self) -> String {
-        let mut lost: Vec<String> = Vec::new();
-        let mut unsupported: Vec<String> = Vec::new();
-        for metric in METRICS.into_iter().filter(|metric| metric.is_activity()) {
-            let Some(found) = self.coverage.metrics.get(metric.raw_name()) else {
-                continue;
-            };
-            for reason in found.missing.keys() {
-                let part = match found.state {
-                    Access::PartlyAvailable => " for part of the recording",
-                    _ => "",
-                };
-                let (list, text) = match reason {
-                    Reason::Unsupported => (&mut unsupported, metric.label().to_string()),
-                    _ => {
-                        let text = format!("{} ({}{part})", metric.label(), explain(*reason));
-                        (&mut lost, text)
-                    }
-                };
-                // Metrics from one source share a label.
-                if !list.contains(&text) {
-                    list.push(text);
-                }
+        let mut note = |text: String| notes.push((Style::Plain, text));
+        let samples = &self.samples;
+        if samples.skipped > 0 {
+            let skipped = plural(samples.skipped, "sample", "samples");
+            note(format!("{skipped} skipped"));
+        }
+        if samples.dropped > 0 {
+            let dropped = plural(samples.dropped, "sample", "samples");
+            note(format!("{dropped} dropped"));
+        }
+        let gaps = self.gaps();
+        if gaps.count > 0 {
+            let count = plural(gaps.count, "gap", "gaps");
+            note(format!("{count}, {} in total", length(gaps.total_ms)));
+        }
+        let changes = self.events.iter().filter_map(|event| match event {
+            Event::ProgramChange { at_ms, .. } => Some(clock(*at_ms)),
+            _ => None,
+        });
+        let changes: Vec<_> = changes.collect();
+        if let Some(latest) = changes.last() {
+            let older = self.discarded.get("program_change").copied();
+            match older.unwrap_or(0).saturating_add(changes.len() as u64) {
+                1 => note(format!("Program changed at {latest}")),
+                n => note(format!("Program changed {n} times, last at {latest}")),
             }
         }
-        let mut text = match self.coverage.level {
-            Level::Full => "full".to_string(),
-            Level::Partial => format!("partial; unavailable: {}", lost.join(", ")),
-        };
-        if !unsupported.is_empty() {
-            text += &format!("; not supported by this kernel: {}", unsupported.join(", "));
+        if self.asleep_ms > 0 {
+            note(format!("Slept for {}", length(self.asleep_ms)));
         }
-        text
+        if let Some(peak) = self.hidden_peak() {
+            note(format!("Memory reached {} between samples", bytes(peak)));
+        }
+        let children = self.children.running.last;
+        if let Some(children) = children.filter(|children| children.value.0 > 0.0) {
+            let children = plural(children.value.0 as u64, "running child", "running children");
+            note(format!("{children}, not included"));
+        }
+        let kills = self.total(Metric::HostOomKills);
+        if let Some(kills) = kills.and_then(|kills| kills.change).filter(|n| *n > 0) {
+            let kills = plural(kills, "out-of-memory kill", "out-of-memory kills");
+            note(format!("Host: {kills}"));
+        }
+        notes
     }
 
-    fn storage_text(&self, row: &mut impl FnMut(&str, String)) {
-        let read = self.total(Metric::ReadBytes);
-        let written = self.total(Metric::WriteBytes);
-        let cancelled = self.total(Metric::CancelledWriteBytes);
-        let (Some(read_change), Some(written_change)) = (read.change, written.change) else {
-            return row("Storage I/O", no_rate(&read, self.samples.taken));
-        };
-        let part = |word: &str, change: u64, total: &Total| {
-            let max = total
-                .max
-                .filter(|max| max.value.0 > 0.0)
-                .map(|max| format!(" (max {}/s at {})", bytes(max.value.0), offset(max.at_ms)));
-            format!("{word} {}{}", bytes(change as f64), max.unwrap_or_default())
-        };
-        let mut text = format!(
-            "{}, {}{}",
-            part("read", read_change, &read),
-            part("written", written_change, &written),
-            gap_note(&read)
-        );
-        if let Some(cancelled) = cancelled.change.filter(|change| *change > 0) {
-            text += &format!(", {} of writes cancelled", bytes(cancelled as f64));
-        }
-        row("Storage I/O", text);
-        row(
-            "",
-            "includes collected children, but not running ones".into(),
-        );
+    /// The kernel's memory peak, if it rose during the recording and looks
+    /// higher than every sample.
+    fn hidden_peak(&self) -> Option<f64> {
+        let peaks = self.programs.iter().map(|program| &program.kernel_peak);
+        let rose = peaks.filter(|peak| peak.rose == Some(true));
+        let highest = rose.filter_map(|peak| peak.latest_bytes.value()).max()?;
+        let sampled = self.total(Metric::Rss)?.max?.value.0;
+        let peak = *highest as f64;
+        (peak > sampled && bytes(peak) != bytes(sampled)).then_some(peak)
     }
 
-    fn children_text(&self, row: &mut impl FnMut(&str, String)) {
-        let children = &self.children;
-        let checked = match (children.last_check_ms, children.running.last) {
-            (Some(at), Some(last)) if at == last.at_ms => {
-                let most = children
-                    .running
-                    .max
-                    .filter(|max| max.value.0 > last.value.0);
-                let most = most
-                    .map(|max| format!(", most {} at {}", count(max.value.0), offset(max.at_ms)));
-                format!(
-                    "{} at the last check at {}{} (checked every 30 s)",
-                    count(last.value.0),
-                    offset(at),
-                    most.unwrap_or_default()
-                )
-            }
-            _ => format!("unavailable: {}", explain_all(&children.running.missing)),
-        };
-        row("Children", checked);
-        if !children.names.is_empty() {
-            let shown = children.names.iter().take(5);
-            let shown: Vec<_> = shown.map(|c| format!("{} ({})", c.name, c.pid)).collect();
-            let more = match children.names.len() {
-                0..=5 => "",
-                _ => ", and more in the saved report",
-            };
-            row("", format!("{}{more}", shown.join(", ")));
-        }
-        let ticks_per_second = self.system.ticks_per_second.max(1) as f64;
-        row(
-            "",
-            match children.collected_cpu.change {
-                Some(ticks) => format!(
-                    "collected children used {:.1} s of CPU",
-                    ticks as f64 / ticks_per_second
-                ),
-                None => format!(
-                    "CPU of collected children: {}",
-                    no_rate(&children.collected_cpu, self.samples.taken)
-                ),
-            },
-        );
-    }
-
-    fn interruptions(&self) -> u64 {
-        interruptions(METRICS.into_iter().map(|metric| {
+    /// Gaps in metrics that could be read at some time. One that never could
+    /// has no figures at all. Metrics from one file fail together, so they
+    /// count once.
+    fn gaps(&self) -> Gaps {
+        let mut seen = BTreeSet::new();
+        let mut all = Gaps::default();
+        for metric in METRICS {
             let found = self.coverage.metrics.get(metric.raw_name());
-            let was_read = found.is_some_and(|found| found.state != Access::Unavailable);
             let gaps = match metric {
-                Metric::ChildrenCpu => self.children.collected_cpu.gaps.count,
-                _ => self.total(metric).gaps.count,
+                Metric::ChildrenCpu => Some(self.children.collected_cpu.gaps),
+                _ => self.total(metric).map(|total| total.gaps),
             };
-            (metric, was_read, gaps)
-        }))
+            if let Some(gaps) = gaps
+                && found.is_some_and(|found| found.state != Access::Unavailable)
+                && seen.insert(metric.source())
+            {
+                all.count = all.count.saturating_add(gaps.count);
+                all.total_ms = all.total_ms.saturating_add(gaps.total_ms);
+            }
+        }
+        all
     }
-
-    /// The latest few events that no other row shows.
-    fn events_text(&self, row: &mut impl FnMut(&str, String)) {
-        const SHOWN: usize = 5;
-        let texts: Vec<String> = self.events.iter().filter_map(event_text).collect();
-        let older = texts.len().saturating_sub(SHOWN);
-        let mut label = "Events";
-        if older > 0 {
-            row(label, format!("{older} earlier in the saved report, then:"));
-            label = "";
-        }
-        for text in texts.into_iter().skip(older) {
-            row(label, text);
-            label = "";
-        }
-    }
-}
-
-/// Counts gaps in metrics that could be read at some time. One that never could
-/// is listed as unavailable instead. Metrics with one source fail together, so
-/// they count once.
-pub fn interruptions(metrics: impl Iterator<Item = (Metric, bool, u64)>) -> u64 {
-    let mut seen = BTreeSet::new();
-    metrics
-        .filter(|(metric, was_read, _)| *was_read && seen.insert(metric.label()))
-        .fold(0, |sum, (_, _, gaps)| sum.saturating_add(gaps))
-}
-
-fn event_text(event: &Event) -> Option<String> {
-    let (at_ms, text) = match event {
-        // Every row with a gap says so itself.
-        Event::Gap { .. } => return None,
-        Event::ProgramChange { at_ms, from, to } => {
-            (at_ms, format!("the program changed from {from} to {to}"))
-        }
-        Event::NameChange {
-            at_ms,
-            from,
-            to,
-            origin,
-        } => {
-            let note = match origin {
-                NameOrigin::SameExecutable => "the same executable",
-                NameOrigin::Unknown => "the executable is unreadable, so the program may differ",
-            };
-            (
-                at_ms,
-                format!("the name changed from {from} to {to} ({note})"),
-            )
-        }
-        Event::Sleep { at_ms, length_ms } => (
-            at_ms,
-            format!("the computer had slept for {}", length(*length_ms)),
-        ),
-        Event::CounterReset { at_ms, metric } => (at_ms, format!("the counter {metric} went down")),
-        Event::PeakReset { at_ms } => (at_ms, "the kernel's memory peak went down".into()),
-    };
-    Some(format!("{} {text}", offset(*at_ms)))
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::timeline::tests::{DENIED, exe, recorder, sample};
+    use crate::timeline::tests::{FAILED, exe, recorder, sample};
 
     pub fn facts() -> Facts {
         Facts {
@@ -1331,7 +1271,7 @@ pub mod tests {
                 boot_id: "boot".into(),
                 started_utc: Utc(1_799_999_000_000),
                 name: Reading::Value("target".into()),
-                exe: Reading::missing(Reason::Denied),
+                exe: Reading::missing(Reason::Failed),
                 control_group: Reading::Value("/system.slice/demo.service".into()),
             },
             settings: Settings {
@@ -1385,14 +1325,29 @@ pub mod tests {
     pub fn view() -> View {
         View {
             tz: TimeZone::UTC,
-            home: Some("/home/someone".into()),
             running: false,
             saved: true,
+            columns: 80,
         }
     }
 
+    fn print(lines: &[Line]) -> String {
+        lines.iter().map(|line| line.text(false) + "\n").collect()
+    }
+
     fn summary(report: &Report) -> String {
-        report.summary(&view()).join("\n")
+        print(&report.summary(&view()))
+    }
+
+    /// The part of a summary below the figures.
+    fn notes(report: &Report, view: &View) -> Vec<String> {
+        let notes = report.notes(view);
+        notes.into_iter().map(|(_, note)| note).collect()
+    }
+
+    fn row<'a>(text: &'a str, label: &str) -> &'a str {
+        let mut lines = text.lines().map(str::trim);
+        lines.find(|line| line.starts_with(label)).unwrap()
     }
 
     /// Samples in which one metric is replaced.
@@ -1418,7 +1373,7 @@ pub mod tests {
             let mut sample = sample(seq, t_ms);
             sample.skipped = skipped;
             sample.readings.values[Metric::Cpu as usize] = Reading::Value(ticks);
-            sample.readings.values[Metric::WriteBytes as usize] = DENIED;
+            sample.readings.values[Metric::WriteBytes as usize] = FAILED;
             recorder.sample(sample).unwrap();
         }
         let exit = Some(Exit::Signal(11));
@@ -1451,24 +1406,23 @@ pub mod tests {
         );
         expect(
             "/timeline/1/write_bytes_per_s",
-            json!([0, null, null, null, null, null, 0, null, null, {"denied": 1}]),
+            json!([0, null, null, null, null, null, 0, null, null, {"failed": 1}]),
         );
         expect("/recent/1/cpu_ticks", json!(1150));
-        expect("/recent/1/write_bytes", json!({"missing": "denied"}));
+        expect("/recent/1/write_bytes", json!({"missing": "failed"}));
         expect(
             "/totals/write_bytes_per_s/gaps",
             json!({"count": 1, "total_ms": 2000}),
         );
-        expect("/coverage/level", json!("partial"));
         expect(
             "/coverage/metrics/write_bytes",
-            json!({"state": "unavailable", "missing": {"denied": 2}}),
+            json!({"state": "unavailable", "missing": {"failed": 2}}),
         );
     }
 
     #[test]
     fn every_listed_part_is_present() {
-        let mut recorder = with(Metric::ReadBytes, &[DENIED, DENIED]);
+        let mut recorder = with(Metric::ReadBytes, &[FAILED, FAILED]);
         recorder.children(0, 0, Reading::Value(Vec::new()));
         let report = build(&recorder, None);
         let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
@@ -1502,7 +1456,6 @@ pub mod tests {
             "system/logical_cpus",
             "system/ticks_per_second",
             "system/cpu_resolution_percent",
-            "coverage/level",
             "samples/taken",
             "samples/skipped",
             "samples/dropped",
@@ -1537,14 +1490,14 @@ pub mod tests {
             }
             assert!(json["coverage"]["metrics"].get(metric.raw_name()).is_some());
         }
-        assert_eq!(json["totals"]["read_bytes_per_s"]["missing"]["denied"], 2);
+        assert_eq!(json["totals"]["read_bytes_per_s"]["missing"]["failed"], 2);
     }
 
     #[test]
     fn a_report_survives_being_saved_and_opened() {
         let mut recorder = with(
             Metric::Rss,
-            &[Reading::Value(100 << 20), DENIED, Reading::Value(1 << 20)],
+            &[Reading::Value(100 << 20), FAILED, Reading::Value(1 << 20)],
         );
         recorder.children(
             2000,
@@ -1563,7 +1516,7 @@ pub mod tests {
 
     #[test]
     fn a_newer_format_is_refused_by_name() {
-        let json = build(&with(Metric::Rss, &[DENIED]), None).to_json();
+        let json = build(&with(Metric::Rss, &[FAILED]), None).to_json();
         let newer = json.replace("\"schema_version\":1", "\"schema_version\":2");
         let error = Report::parse(newer.as_bytes()).unwrap_err();
         assert!(
@@ -1579,52 +1532,232 @@ pub mod tests {
     }
 
     #[test]
-    fn zero_unavailable_and_too_few_samples_differ() {
-        let text = summary(&build(&with(Metric::ReadBytes, &[DENIED]), None));
-        assert!(
-            text.contains("CPU           not enough samples (1 taken; at least 2 needed)"),
-            "{text}"
+    fn a_report_with_refused_readings_still_opens() {
+        // Revision 3 of the design recorded a process without its storage I/O.
+        let recorder = with(Metric::WriteBytes, &[FAILED, FAILED]);
+        let json = build(&recorder, Some((StopReason::Duration, None))).to_json();
+        let old = json
+            .replace("\"failed\"", "\"denied\"")
+            .replace("\"coverage\":{", "\"coverage\":{\"level\":\"partial\",");
+        assert_eq!(
+            old.matches("denied").count(),
+            json.matches("\"failed\"").count()
         );
-        assert!(text.contains("\nSwap          0\n"), "{text}");
-        assert!(
-            text.contains("\nStorage I/O   unavailable: permission denied\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "\nAccess        partial; unavailable: storage I/O (permission denied)\n"
-            )
-        );
-        assert!(
-            text.contains("no samples skipped, 0 late; no gaps"),
-            "{text}"
-        );
+        assert!(old.contains("\"partial\""));
+        let text = summary(&Report::parse(old.as_bytes()).unwrap());
+        let figures: Vec<_> = row(&text, "Write").split_whitespace().collect();
+        assert_eq!(figures, ["Write", "n/a", "n/a", "n/a"]);
+        assert!(!text.contains("partial") && !text.contains("denied"));
     }
 
     #[test]
-    fn a_metric_that_fails_later_shows_its_gap() {
-        let rss = [Reading::Value(100), DENIED, Reading::Value(100)];
-        let report = build(&with(Metric::Rss, &rss), None);
+    fn the_summary_is_exactly_this() {
+        let mut recorder = recorder();
+        for (seq, rss, cpu, fds) in [
+            (1, 0, 0, 5),
+            (2, 50, 50, 5),
+            (3, 100, 300, 5),
+            (4, 25, 300, 5),
+        ] {
+            let mut sample = sample(seq, (seq - 1) * 1000);
+            let mut set = |metric: Metric, value| {
+                sample.readings.values[metric as usize] = Reading::Value(value);
+            };
+            set(Metric::Rss, rss << 20);
+            set(Metric::Cpu, cpu);
+            set(Metric::Descriptors, fds);
+            set(Metric::DescriptorLimit, 1024);
+            sample.readings.values[Metric::Swap as usize] = Reading::missing(Reason::Unsupported);
+            recorder.sample(sample).unwrap();
+        }
+        let mut report = build(&recorder, Some((StopReason::Duration, None)));
+        report.settings.label = Some("a label".into());
+        // Swap never had a reading, a constant value has no chart, and neither
+        // a failed nor a first sample has a rate.
+        let expected = "\
+a label  target 42                                       15 Jan 2027 08:00 · 3 s
+
+                    mean        max       last
+  CPU               100%       250%         0%  ·▂█▁
+  Memory          44 MiB    100 MiB     25 MiB  ▁▅█▃
+  Swap               n/a        n/a        n/a
+  Threads              0          0          0
+  Descriptors          5          5          5  soft limit 1,024
+  Read                 0          0          0
+  Write                0          0          0
+";
+        assert_eq!(summary(&report), expected);
+    }
+
+    #[test]
+    fn the_panel_has_the_same_rows() {
+        let recorder = with(
+            Metric::Rss,
+            &[Reading::Value(1 << 20), FAILED, Reading::Value(4 << 20)],
+        );
+        let mut facts = facts();
+        let text = print(&panel(&recorder, &facts, 2_500, 77));
+        let labels: Vec<_> = text.lines().skip(2).map(|line| &line[2..13]).collect();
+        let labels: Vec<_> = labels.iter().map(|label| label.trim()).collect();
+        assert_eq!(labels, ROWS.map(|(label, ..)| label));
+        assert!(text.lines().next().unwrap().starts_with("target 42 "));
+        assert!(text.lines().next().unwrap().ends_with(" 0:00:02"));
+        assert_eq!(row(&text, "Memory"), "Memory         4.0 MiB  ▃·█");
+        assert_eq!(row(&text, "Swap"), "Swap                 0");
+        facts.settings.duration_ms = Some(30_000);
+        let text = print(&panel(&recorder, &facts, 2_500, 77));
+        assert!(text.lines().next().unwrap().ends_with(" 0:00:02 / 0:00:30"));
+
+        // A value that is missing now is not replaced by an earlier one.
+        let missing = with(Metric::Rss, &[Reading::Value(1), FAILED]);
+        let text = print(&panel(&missing, &facts, 1_000, 77));
+        assert_eq!(row(&text, "Memory"), "Memory             n/a  █·");
+        let cpu = [Reading::Value(1), Reading::Value(9), FAILED];
+        let text = print(&panel(&with(Metric::Cpu, &cpu), &facts, 2_000, 77));
+        assert_eq!(row(&text, "CPU"), "CPU                n/a  ·█·");
+    }
+
+    #[test]
+    fn a_chart_keeps_the_highest_value_of_a_step() {
+        let mut slots = vec![Some(1.0); 600];
+        slots[299] = Some(80.0);
+        slots[450] = None;
+        let chart = draw(&slots, 60);
+        assert_eq!(chart.chars().count(), 60);
+        assert_eq!(chart.chars().filter(|c| *c == '█').count(), 1);
+        assert_eq!(chart.chars().nth(29), Some('█'));
+        // The step around a missing reading still has other readings.
+        assert!(!chart.contains('·'));
+        assert_eq!(draw(&slots, 600).chars().nth(450), Some('·'));
+        // It starts at zero, so half of the highest value is half as high.
+        assert_eq!(draw(&[Some(50.0), Some(100.0), Some(0.0)], 60), "▅█▁");
+        assert_eq!(draw(&[Some(0.0), None], 60), "▁·");
+    }
+
+    #[test]
+    fn every_width_keeps_the_figures() {
+        let mut recorder = recorder();
+        for seq in 1..=300 {
+            let mut sample = sample(seq, (seq - 1) * 1000);
+            for metric in METRICS {
+                let step = match metric {
+                    Metric::Threads | Metric::Descriptors => seq * 3_000,
+                    Metric::DescriptorLimit => 1024,
+                    _ => seq * seq * 77_777,
+                };
+                sample.readings.values[metric as usize] = Reading::Value(step);
+            }
+            recorder.sample(sample).unwrap();
+        }
+        let mut facts = facts();
+        facts.settings.label = Some("長い名前 ".repeat(30));
+        let mut report = build(&recorder, None);
+        report.settings.label = facts.settings.label.clone();
+        let mut charts = Vec::new();
+        for columns in [40, 80, 200] {
+            let view = View { columns, ..view() };
+            let lines = report.summary(&view);
+            assert!(
+                lines.iter().all(|line| line.width() <= columns),
+                "{columns}"
+            );
+            let text = print(&lines);
+            for (label, metric, show) in ROWS {
+                let total = report.total(metric).unwrap();
+                for figure in [
+                    total.mean,
+                    total.max.map(|at| at.value),
+                    total.last.map(|at| at.value),
+                ] {
+                    let figure = show(figure.unwrap().0);
+                    assert!(
+                        row(&text, label).contains(&figure),
+                        "{columns}: {figure}\n{text}"
+                    );
+                }
+            }
+            charts.push(
+                row(&text, "CPU")
+                    .matches(['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'])
+                    .count(),
+            );
+            let lines = panel(&recorder, &facts, 299_000, columns);
+            assert!(
+                lines.iter().all(|line| line.width() <= columns),
+                "{columns}"
+            );
+        }
+        assert!(
+            charts[0] == 0 && charts[1] >= 8 && charts[1] < charts[2],
+            "{charts:?}"
+        );
+        for columns in 0..40 {
+            assert!(!panel(&recorder, &facts, 0, columns).is_empty());
+        }
+
+        // A very long limit moves below its row, and no chart is lost.
+        let limit = report.totals.get_mut("descriptor_soft_limit").unwrap();
+        limit.last.as_mut().unwrap().value = Figure(1_073_741_816.0);
         let text = summary(&report);
-        assert!(
-            text.contains("100 B   (1 gap, 1 s: permission denied)"),
-            "{text}"
-        );
-        assert!(
-            text.contains("memory (RSS) (permission denied for part of the recording)"),
-            "{text}"
-        );
-        assert!(text.contains("0 late; 1 gap\n"), "{text}");
+        assert!(text.contains("\n    soft limit 1,073,741,816\n"), "{text}");
+        assert!(row(&text, "CPU").contains('█'), "{text}");
     }
 
     #[test]
-    fn unsupported_metrics_do_not_lower_the_level() {
-        let unsupported = Reading::missing(Reason::Unsupported);
-        let report = build(&with(Metric::Swap, &[unsupported]), None);
-        assert_eq!(report.coverage.level, Level::Full);
-        assert!(
-            summary(&report).contains("Access        full; not supported by this kernel: swap")
+    fn color_changes_nothing_but_color() {
+        let line = Line(vec![
+            (Style::Alert, "a\x1b[2Jb".into()),
+            (Style::Plain, "c".into()),
+        ]);
+        assert_eq!(line.text(false), r"a\u{1b}[2Jbc");
+        assert_eq!(line.text(true), "\x1b[31ma\\u{1b}[2Jb\x1b[0mc");
+    }
+
+    #[test]
+    fn a_recording_without_events_has_no_notes() {
+        let report = build(
+            &with(Metric::Rss, &[Reading::Value(1), Reading::Value(2)]),
+            Some((StopReason::Interrupt, None)),
         );
+        assert!(notes(&report, &view()).is_empty());
+        assert!(
+            summary(&report)
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("  Write")
+        );
+    }
+
+    #[test]
+    fn failed_readings_are_one_note() {
+        let (value, end) = (Reading::Value(100), Some((StopReason::Interrupt, None)));
+        let once = with(Metric::Rss, &[value.clone(), FAILED, value.clone()]);
+        assert_eq!(notes(&build(&once, end), &view()), ["1 gap, 1 s in total"]);
+
+        // Three metrics from one file fail together, twice.
+        let mut recorder = recorder();
+        for seq in 1..=5 {
+            let mut sample = sample(seq, (seq - 1) * 1000);
+            for metric in [
+                Metric::ReadBytes,
+                Metric::WriteBytes,
+                Metric::CancelledWriteBytes,
+            ] {
+                if seq % 2 == 0 {
+                    sample.readings.values[metric as usize] = FAILED;
+                }
+            }
+            recorder.sample(sample).unwrap();
+        }
+        assert_eq!(
+            notes(&build(&recorder, end), &view()),
+            ["2 gaps, 2 s in total"]
+        );
+
+        // What never had a reading shows `n/a`, which says enough.
+        let never = build(&with(Metric::Rss, &[FAILED, FAILED]), end);
+        assert!(notes(&never, &view()).is_empty());
     }
 
     #[test]
@@ -1632,9 +1765,6 @@ pub mod tests {
         assert_eq!(cpu_resolution(250, 1000).0, 0.4);
         assert_eq!(cpu_resolution(100, 1000).0, 1.0);
         assert_eq!(cpu_resolution(100, 100).0, 10.0);
-        let mut report = build(&with(Metric::Rss, &[DENIED]), None);
-        report.system.cpu_resolution_percent = cpu_resolution(250, 1000);
-        assert!(summary(&report).contains("CPU steps of 0.4% (100% = one logical CPU)"));
     }
 
     #[test]
@@ -1644,17 +1774,10 @@ pub mod tests {
             recorder.sample(sample(i + 1, i * 1000)).unwrap();
         }
         let report = build(&recorder, Some((StopReason::Interrupt, None)));
-        let text = summary(&report);
-        assert!(
-            text.contains(
-                "whole recording in 64 s slots; last 600 samples at 1 s, covering 9 min 59 s"
-            ),
-            "{text}"
-        );
-        assert_eq!(
-            (report.resolution.slot_ms, report.recent.len()),
-            (64_000, 600)
-        );
+        let resolution = &report.resolution;
+        assert_eq!((resolution.slot_ms, resolution.interval_ms), (64_000, 1000));
+        assert_eq!(resolution.recent_from_ms, (28_800 - 600) * 1000);
+        assert_eq!((report.timeline.len(), report.recent.len()), (450, 600));
     }
 
     #[test]
@@ -1664,74 +1787,117 @@ pub mod tests {
             &[Reading::Value(1), Reading::Value(2)],
         );
         let stop = Some((StopReason::TargetExited, Some(Exit::Signal(9))));
-        let text = summary(&build(&recorder, stop));
-        assert!(text.contains(
-            "\nEnded         target was killed by signal 9 (SIGKILL), reported by the kernel\n"
-        ));
-        assert!(text.contains("\n\nHost          lowest available memory 0 at +0:00:00; 1 out-of-memory kills on the whole system\n"), "{text}");
-        assert!(
-            !text.contains("because") && !text.contains("crash"),
-            "{text}"
-        );
+        let notes = notes(&build(&recorder, stop), &view());
+        assert_eq!(notes, ["Killed by SIGKILL", "Host: 1 out-of-memory kill"]);
     }
 
     #[test]
     fn every_ending_has_its_own_words() {
-        let recorder = with(Metric::Rss, &[DENIED]);
-        let ended = |reason, exit| {
-            let text = summary(&build(&recorder, Some((reason, exit))));
-            text.lines()
-                .find(|line| line.starts_with("Ended"))
-                .unwrap()
-                .to_string()
-        };
+        use crate::linux::NoExit;
+        let recorder = with(Metric::Rss, &[Reading::Value(1)]);
+        let ended = |reason, exit| notes(&build(&recorder, Some((reason, exit))), &view());
         let exited = |exit| ended(StopReason::TargetExited, Some(exit));
-        assert!(
-            exited(Exit::Code(3)).ends_with("target exited with code 3, reported by the kernel")
-        );
-        let mut seen = BTreeSet::from([exited(Exit::Code(3))]);
+        assert_eq!(exited(Exit::Signal(11)), ["Killed by SIGSEGV"]);
+        assert_eq!(exited(Exit::Signal(64)), ["Killed by signal 64"]);
+        assert_eq!(exited(Exit::Code(1)), ["Exited with code 1"]);
+        assert_eq!(exited(Exit::Code(0)), ["Exited with code 0"]);
         for why in [
             NoExit::Unsupported,
             NoExit::Timeout,
             NoExit::Denied,
             NoExit::Failed,
         ] {
-            let text = exited(Exit::Missing(why));
-            assert!(text.contains("exit code or signal unavailable: "), "{text}");
-            seen.insert(text);
+            assert_eq!(exited(Exit::Missing(why)), ["Exited, cause unknown"]);
         }
+        for (reason, note) in [
+            (StopReason::Protected, "Became protected"),
+            (StopReason::IdentityLost, "Lost track of the process"),
+            (StopReason::AnalyzerError, "Stopped by an internal error"),
+        ] {
+            assert_eq!(ended(reason, None), [note]);
+        }
+        // Ordinary endings need no words.
         for reason in [
             StopReason::Duration,
             StopReason::Interrupt,
             StopReason::Terminate,
             StopReason::Hangup,
-            StopReason::IdentityLost,
-            StopReason::AnalyzerError,
         ] {
-            seen.insert(ended(reason, None));
+            assert!(ended(reason, None).is_empty());
         }
-        assert_eq!(seen.len(), 11);
+    }
+
+    #[test]
+    fn every_other_case_has_its_note() {
+        let mut recorder = with(
+            Metric::Rss,
+            &[Reading::Value(10 << 20), Reading::Value(20 << 20)],
+        );
+        let kids = |count| {
+            Reading::Value(
+                (0..count)
+                    .map(|pid| Child {
+                        pid,
+                        name: "kid".into(),
+                    })
+                    .collect(),
+            )
+        };
+        recorder.children(1000, 0, kids(1));
+        let end = Some((StopReason::Interrupt, None));
+        assert_eq!(
+            notes(&build(&recorder, end), &view()),
+            ["1 running child, not included"]
+        );
+        recorder.children(1000, 0, kids(3));
+        let mut report = build(&recorder, end);
+        report.samples.skipped = 2;
+        report.samples.dropped = 1;
+        report.asleep_ms = 35 * 60_000;
+        report.programs[0].kernel_peak.rose = Some(true);
+        report.programs[0].kernel_peak.latest_bytes = Reading::Value(411 << 20);
+        assert_eq!(
+            notes(&report, &view()),
+            [
+                "2 samples skipped",
+                "1 sample dropped",
+                "Slept for 35 min",
+                "Memory reached 411 MiB between samples",
+                "3 running children, not included",
+            ]
+        );
+        // A peak from before the recording, or one that was seen, says nothing.
+        report.programs[0].kernel_peak.rose = Some(false);
+        assert!(!summary(&report).contains("Memory reached"));
+        report.programs[0].kernel_peak.rose = Some(true);
+        report.programs[0].kernel_peak.latest_bytes = Reading::Value(20 << 20);
+        assert!(!summary(&report).contains("Memory reached"));
+
+        let unsaved = View {
+            saved: false,
+            ..view()
+        };
+        assert_eq!(notes(&report, &unsaved)[0], "Not saved");
+        report.state = State::Incomplete;
+        assert_eq!(notes(&report, &view())[0], "Incomplete");
     }
 
     #[test]
     fn a_report_without_its_writer_is_interrupted() {
-        let report = build(&with(Metric::Rss, &[DENIED]), None);
+        let report = build(&with(Metric::Rss, &[Reading::Value(1)]), None);
         assert_eq!(report.state_text(true), "recording");
         assert_eq!(report.state_text(false), "interrupted");
-        let text = summary(&report);
-        assert!(
-            text.contains("INTERRUPTED: this report is incomplete")
-                && text.contains("15 Jan 08:00:00")
+        assert_eq!(
+            notes(&report, &view()),
+            ["Interrupted, last saved 08:00:00"]
         );
         let live = View {
             running: true,
             ..view()
         };
-        assert!(
-            report
-                .summary(&live)
-                .join("\n")
-                .contains("still recording; last checkpoint")
+        assert_eq!(
+            notes(&report, &live),
+            ["Still recording, last saved 08:00:00"]
         );
     }
 
@@ -1745,17 +1911,18 @@ pub mod tests {
             sample.readings.values[Metric::PeakRss as usize] = Reading::Value(rss << 20);
             recorder.sample(sample).unwrap();
         }
-        let text = summary(&build(&recorder, None));
-        assert!(
-            text.contains("RSS 312 MiB -> 300 MiB   highest sample 312 MiB at +0:00:00"),
-            "{text}"
+        let mut report = build(&recorder, Some((StopReason::Interrupt, None)));
+        assert_eq!(report.programs.len(), 2);
+        let highest = |i: usize| report.programs[i].rss_bytes.max.unwrap().value.0;
+        assert_eq!(
+            [highest(0), highest(1)],
+            [f64::from(312 << 20), f64::from(4 << 20)]
         );
-        assert!(
-            text.contains("RSS 2.0 MiB -> 4.0 MiB   highest sample 4.0 MiB at +0:00:03"),
-            "{text}"
-        );
-        assert!(
-            text.contains("+0:00:02 the program changed from target (/bin/1) to target (/bin/2)")
+        assert_eq!(notes(&report, &view()), ["Program changed at 0:00:02"]);
+        report.discarded.insert("program_change".into(), 4);
+        assert_eq!(
+            notes(&report, &view()),
+            ["Program changed 5 times, last at 0:00:02"]
         );
     }
 
@@ -1766,15 +1933,20 @@ pub mod tests {
         assert_eq!(escape(hostile), safe);
 
         // As in a report that somebody else edited.
-        let mut report = build(&with(Metric::Rss, &[DENIED]), None);
+        let mut report = build(&with(Metric::Rss, &[FAILED]), None);
         report.settings.label = Some(hostile.into());
         report.target.name = Reading::Value(hostile.into());
         report.children.names = vec![Child {
             pid: 1,
             name: hostile.into(),
         }];
-        let lines = report.summary(&view());
-        let printed: Vec<_> = lines.iter().map(|line| escape(line)).collect();
+        // Wide enough to show both in full.
+        let view = View {
+            columns: 100,
+            ..view()
+        };
+        let lines = report.summary(&view);
+        let printed: Vec<_> = lines.iter().map(|line| line.text(false)).collect();
         assert!(printed.iter().all(|line| !line.contains(is_deceptive)));
         assert!(printed[0].starts_with(safe));
 
@@ -1789,25 +1961,43 @@ pub mod tests {
 
     #[test]
     fn figures_are_readable() {
-        let sizes = [0.0, 512.0, 1536.0, 212.0 * 1048576.0, 1.9 * 1073741824.0].map(bytes);
-        assert_eq!(sizes, ["0", "512 B", "1.5 KiB", "212 MiB", "1.9 GiB"]);
+        let sizes = [
+            0.0,
+            0.2,
+            512.0,
+            1000.0,
+            1536.0,
+            212.0 * 1048576.0,
+            1.9 * 1073741824.0,
+        ]
+        .map(bytes);
+        assert_eq!(
+            sizes,
+            [
+                "0", "<1 B", "512 B", "1.0 KiB", "1.5 KiB", "212 MiB", "1.9 GiB"
+            ]
+        );
+        assert_eq!([0.0, 1536.0].map(rate), ["0", "1.5 KiB/s"]);
         let shares = [0.0, 0.024, 0.4, 1.0, 5.25, 41.4, 187.0].map(percent);
+        assert_eq!(shares, ["0%", "<0.1%", "0.4%", "1%", "5.2%", "41%", "187%"]);
         assert_eq!(
-            shares,
-            ["0%", "0.02%", "0.40%", "1%", "5.2%", "41%", "187%"]
+            [0.0, 9.96, 999.0, 1019.0, 1234567.0].map(count),
+            ["0", "10", "999", "1,019", "1,234,567"]
         );
         assert_eq!(
-            [0.0, 999.0, 1019.0, 1234567.0].map(count),
-            ["0", "999", "1,019", "1,234,567"]
+            [0, 400, 1000, 30_020, 61_000, 10_032_000].map(length),
+            [
+                "0 s",
+                "0.4 s",
+                "1 s",
+                "30 s",
+                "1 min 1 s",
+                "2 h 47 min 12 s"
+            ]
         );
         assert_eq!(
-            [0, 400, 1000, 61_000, 10_032_000].map(length),
-            ["0 s", "0.4 s", "1 s", "1 min 1 s", "2 h 47 min 12 s"]
+            [0, 760_999, 36_000_000].map(clock),
+            ["0:00:00", "0:12:40", "10:00:00"]
         );
-        assert_eq!(offset(1_930_000), "+0:32:10");
-        let home = Some("/home/me");
-        assert_eq!(shorten("/home/me/bin/x", home), "~/bin/x");
-        assert_eq!(shorten("/home/menace/x", home), "/home/menace/x");
-        assert_eq!(shorten("/x", Some("/")), "/x");
     }
 }

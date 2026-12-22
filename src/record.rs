@@ -1,7 +1,6 @@
 //! The loop, and the order of starting, saving and stopping.
 
-use std::collections::BTreeMap;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,12 +13,12 @@ use rustix::io::Errno;
 use rustix::time::{ClockId, clock_gettime};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
-use crate::linux::{self, Exit, Liveness, NoExit};
+use crate::linux::{self, Exit, Gone, Liveness, NoExit, OpenError};
 use crate::report::{
-    self, Analyzer, End, Facts, Figure, Report, Settings, Stop, StopReason, Target, Utc, View,
+    self, Analyzer, End, Facts, Figure, Line, Report, Settings, Stop, StopReason, Target, Utc,
 };
 use crate::store::{Failure, Store};
-use crate::timeline::{METRICS, Metric, Reading, Readings, Reason, Recorder, Sample};
+use crate::timeline::{Readings, Recorder, Sample};
 
 pub const OK: u8 = 0;
 pub const FAILED: u8 = 1;
@@ -189,18 +188,33 @@ impl Schedule {
 
 // ---------------------------------------------------------------- terminal
 
-struct Terminal {
-    quiet: bool,
-    has_status: bool,
-    shown: bool,
+/// The live panel, which is drawn over itself.
+struct Panel {
+    on: bool,
+    color: bool,
+    /// The width of every line that is on the screen now.
+    shown: Vec<usize>,
 }
 
-impl Terminal {
+impl Panel {
     fn new(quiet: bool) -> Self {
-        Terminal {
-            quiet,
-            has_status: !quiet && std::io::stderr().is_terminal(),
-            shown: false,
+        Panel {
+            on: !quiet && report::terminal_size(std::io::stderr()).is_some(),
+            color: report::wants_color(),
+            shown: Vec::new(),
+        }
+    }
+
+    /// Moves from the last line of the panel to the start of the first one.
+    fn back(&self, columns: usize) -> String {
+        // If the window got narrower, its lines have been wrapped.
+        let rows = self
+            .shown
+            .iter()
+            .map(|width| width.div_ceil(columns).max(1));
+        match rows.sum::<usize>() {
+            0 | 1 => "\r".into(),
+            rows => format!("\r\x1b[{}A", rows - 1),
         }
     }
 
@@ -209,66 +223,39 @@ impl Terminal {
     }
 
     fn clear(&mut self) {
-        if std::mem::take(&mut self.shown) {
-            Terminal::write("\r\x1b[2K");
+        if !self.shown.is_empty() {
+            let (columns, _) = report::terminal_size(std::io::stderr()).unwrap_or((80, 24));
+            Panel::write(&(self.back(columns) + "\x1b[J"));
+            self.shown.clear();
         }
     }
 
-    /// Startup messages, which `--quiet` hides.
-    fn note(&mut self, line: &str) {
-        if !self.quiet {
-            self.say(line);
+    /// Draws what `lines` returns for a number of columns.
+    fn draw(&mut self, lines: impl FnOnce(usize) -> Vec<Line>) {
+        let Some((columns, rows)) = report::terminal_size(std::io::stderr()) else {
+            return;
+        };
+        // Room for the "^C" that a terminal adds, which must not wrap.
+        let mut lines = lines(columns.saturating_sub(3));
+        if lines.len() > rows {
+            lines.truncate(1);
         }
+        let text: Vec<_> = lines
+            .iter()
+            .map(|line| line.text(self.color) + "\x1b[K")
+            .collect();
+        Panel::write(&(self.back(columns) + &text.join("\r\n") + "\x1b[J"));
+        self.shown = lines.iter().map(Line::width).collect();
     }
 
-    fn say(&mut self, line: &str) {
+    /// Prints a message above the panel, which comes back with the next draw.
+    fn say(&mut self, message: &str) {
         self.clear();
-        report::print_error(line);
-    }
-
-    fn status(&mut self, line: &str) {
-        if self.has_status {
-            let size = rustix::termios::tcgetwinsize(std::io::stderr());
-            // A terminal that does not know its size says 0.
-            let width = size.map_or(0, |size| usize::from(size.ws_col));
-            let width = if width == 0 { 80 } else { width };
-            let line: String = report::escape(line).chars().take(width - 1).collect();
-            Terminal::write(&format!("\r\x1b[2K{line}"));
-            self.shown = true;
-        }
+        report::say(message);
     }
 }
 
 // --------------------------------------------------------------- recording
-
-/// What cannot be read right now, by the name shown to people.
-type Unavailable = BTreeMap<&'static str, Reason>;
-
-fn unavailable(readings: &Readings) -> Unavailable {
-    let metrics = METRICS.into_iter().filter_map(|metric| {
-        let reason = readings.values[metric as usize].reason()?;
-        Some((metric.label(), reason))
-    });
-    let exe = readings.exe.reason().map(|reason| ("executable", reason));
-    metrics.chain(exe).collect()
-}
-
-/// `swap, threads (permission denied); ...`
-fn list(unavailable: &Unavailable) -> String {
-    let mut by_reason: BTreeMap<Reason, Vec<&str>> = BTreeMap::new();
-    for (name, reason) in unavailable {
-        by_reason.entry(*reason).or_default().push(name);
-    }
-    let parts = by_reason.iter();
-    let parts =
-        parts.map(|(why, names)| format!("{} ({})", names.join(", "), report::explain(*why)));
-    parts.collect::<Vec<_>>().join("; ")
-}
-
-fn has_activity(readings: &Readings) -> bool {
-    let mut activity = METRICS.into_iter().filter(|metric| metric.is_activity());
-    activity.any(|metric| readings.values[metric as usize].value().is_some())
-}
 
 /// A recording that has begun.
 struct Session {
@@ -277,10 +264,9 @@ struct Session {
     recorder: Recorder,
     schedule: Schedule,
     store: Store,
-    terminal: Terminal,
+    panel: Panel,
     start: Now,
     seq: u64,
-    unavailable: Unavailable,
     next_children_ms: u64,
     failed_saves: u64,
     /// When the latest complete version was made.
@@ -289,8 +275,8 @@ struct Session {
 }
 
 pub fn run(options: Options) -> u8 {
-    let fail = |status: u8, line: String| {
-        report::print_error(&format!("error: {line}"));
+    let fail = |status: u8, message: String| {
+        report::say(&message);
         status
     };
     let signals = match Signals::install() {
@@ -299,12 +285,7 @@ pub fn run(options: Options) -> u8 {
     };
     let target = match linux::Target::open(options.pid) {
         Ok(target) => target,
-        Err(error) => {
-            for line in error.message(options.pid) {
-                report::print_error(&line);
-            }
-            return NOT_OBSERVED;
-        }
+        Err(error) => return fail(NOT_OBSERVED, error.message(options.pid)),
     };
     let store = match &options.output {
         Some(path) => Store::at(path),
@@ -341,24 +322,20 @@ impl Session {
         signals: &Signals,
     ) -> Result<Session, (u8, String)> {
         let pid = target.pid;
-        let not_observed = |why: &str| (NOT_OBSERVED, format!("process {pid} {why}."));
+        let not_observed = |why: &str| (NOT_OBSERVED, format!("{pid} {why}."));
         let start = now();
         let readings = target.sample();
         // The recording begins when this sample is accepted, so this is the
         // last moment at which a stop request leaves no report.
         if signals.stop().is_some() {
-            let line = "stopped before the recording began, so there is no report.";
+            let line = "stopped before the recording began. There is no report.";
             return Err((FAILED, line.into()));
         }
         let readings = readings.map_err(|gone| match gone {
-            Liveness::Exited => not_observed("exited before the first sample was complete"),
-            _ => not_observed("could not be confirmed as the one that was opened"),
+            Gone::Exited => not_observed("exited before the first sample was complete"),
+            Gone::Unknown => not_observed("could not be confirmed as the one that was opened"),
+            Gone::Protected => (NOT_OBSERVED, OpenError::Protected.message(pid)),
         })?;
-        let unavailable = unavailable(&readings);
-        if !has_activity(&readings) {
-            let why = format!("cannot be observed. Unavailable: {}", list(&unavailable));
-            return Err(not_observed(&why));
-        }
 
         let interval_ms = options.interval_ms;
         let ticks_per_second = system.ticks_per_second;
@@ -394,10 +371,9 @@ impl Session {
             target,
             schedule,
             store,
-            terminal: Terminal::new(options.quiet),
+            panel: Panel::new(options.quiet),
             start,
             seq: 0,
-            unavailable,
             next_children_ms: 0,
             failed_saves: 0,
             last_good: None,
@@ -407,7 +383,6 @@ impl Session {
         accepted.map_err(|_| not_observed("is no longer the one that was opened"))?;
         session.check_children(start);
 
-        // The report must exist before anyone is told where it is.
         if let (_, Err(failure)) = session.save(None) {
             let Failure::NotSynced(_) = failure else {
                 let why = session.explain(&failure);
@@ -419,41 +394,7 @@ impl Session {
             };
             session.warn_about_checkpoint(&failure);
         }
-        session.announce();
         Ok(session)
-    }
-
-    fn announce(&mut self) {
-        let report = &self.facts.target;
-        let name = report.name.value().map_or("unknown name", |name| name);
-        let id = &self.store.id;
-        let started = format!("Recording {id}: {name} (PID {})", report.pid);
-        self.terminal.note(&started);
-        let path = format!("Report: {}", self.store.path().display());
-        self.terminal.note(&path);
-
-        let mut missing = self.unavailable.clone();
-        if let Some(reason) = self.facts.target.control_group.reason() {
-            missing.insert("control group", reason);
-        }
-        let values = self.recorder.recent.back().map(|sample| &sample.values);
-        let is_partial = values.is_some_and(|values| {
-            let mut activity = METRICS.into_iter().filter(|metric| metric.is_activity());
-            activity.any(|metric| {
-                let reason = values[metric as usize].reason();
-                reason.is_some_and(|reason| reason != Reason::Unsupported)
-            })
-        });
-        let level = if is_partial { "partial" } else { "full" };
-        self.terminal.note(&match missing.is_empty() {
-            true => format!("Access: {level}"),
-            false => format!("Access: {level}; unavailable: {}", list(&missing)),
-        });
-        let how = match self.facts.settings.duration_ms {
-            Some(ms) => format!("Stops after {}, or with Ctrl+C.", report::length(ms)),
-            None => "Press Ctrl+C to stop.".into(),
-        };
-        self.terminal.note(&how);
     }
 
     /// Adds a sample. Returns whether a checkpoint is due.
@@ -506,7 +447,13 @@ impl Session {
                 return because(StopReason::Duration);
             }
 
-            let wake_ns = due_ms.min(duration_ms).saturating_mul(1_000_000);
+            let mut wake_ms = due_ms.min(duration_ms);
+            if self.panel.on {
+                self.show(t_ms);
+                // The clock in the panel goes on between samples.
+                wake_ms = wake_ms.min((t_ms / 1000 + 1) * 1000);
+            }
+            let wake_ns = wake_ms.saturating_mul(1_000_000);
             let wake_ns = self.start.awake_ns.saturating_add(wake_ns);
             let wait = Duration::from_nanos(wake_ns.saturating_sub(now().awake_ns));
             let wait = Timespec::try_from(wait).ok();
@@ -529,16 +476,14 @@ impl Session {
     /// Takes one sample, and does what is due after it.
     fn sample(&mut self, at: Now) -> Result<(), StopReason> {
         let readings = self.target.sample().map_err(|gone| match gone {
-            Liveness::Exited => StopReason::TargetExited,
-            _ => StopReason::IdentityLost,
+            Gone::Exited => StopReason::TargetExited,
+            Gone::Unknown => StopReason::IdentityLost,
+            Gone::Protected => StopReason::Protected,
         })?;
-        let unavailable = unavailable(&readings);
         let checkpoint_is_due = self.accept(at, readings)?;
-        self.report_changes(unavailable);
         if self.recorder.last_ms >= self.next_children_ms {
             self.check_children(at);
         }
-        self.show_status();
         if checkpoint_is_due && let (_, Err(failure)) = self.save(None) {
             self.warn_about_checkpoint(&failure);
         }
@@ -556,55 +501,10 @@ impl Session {
         }
     }
 
-    /// Says which metrics were lost or came back since the previous sample.
-    fn report_changes(&mut self, now: Unavailable) {
-        if now == self.unavailable {
-            return;
-        }
-        let at = report::offset(self.recorder.last_ms);
-        let mut lost = now.clone();
-        lost.retain(|name, reason| self.unavailable.get(name) != Some(reason));
-        let mut back = std::mem::replace(&mut self.unavailable, now);
-        back.retain(|name, _| !self.unavailable.contains_key(name));
-        if !lost.is_empty() {
-            let line = format!("warning: {at} unavailable from now on: {}", list(&lost));
-            self.terminal.say(&line);
-        }
-        if !back.is_empty() {
-            let names: Vec<_> = back.into_keys().collect();
-            let line = format!("{at} available again: {}", names.join(", "));
-            self.terminal.say(&line);
-        }
-    }
-
-    fn show_status(&mut self) {
-        if !self.terminal.has_status {
-            return;
-        }
-        let recorder = &self.recorder;
-        let Some(sample) = recorder.recent.back() else {
-            return;
-        };
-        let show = |metric: Metric, show: fn(f64) -> String| match &sample.values[metric as usize] {
-            Reading::Value(value) => show(*value as f64),
-            Reading::Missing { .. } => "-".into(),
-        };
-        let cpu = recorder.track(Metric::Cpu).total.last;
-        let cpu = cpu.filter(|cpu| cpu.at_ms == sample.t_ms);
-        let gaps = report::interruptions(METRICS.into_iter().map(|metric| {
-            let track = recorder.track(metric);
-            (metric, track.readings > 0, track.gaps(sample.t_ms).0)
-        }));
-        let line = format!(
-            "{}  gaps {gaps}  CPU {}  RSS {}  swap {}  threads {}  descriptors {}",
-            &report::offset(sample.t_ms)[1..],
-            cpu.map_or("-".into(), |cpu| report::percent(cpu.value)),
-            show(Metric::Rss, report::bytes),
-            show(Metric::Swap, report::bytes),
-            show(Metric::Threads, report::count),
-            show(Metric::Descriptors, report::count),
-        );
-        self.terminal.status(&line);
+    fn show(&mut self, now_ms: u64) {
+        let (recorder, facts) = (&self.recorder, &self.facts);
+        self.panel
+            .draw(|columns| report::panel(recorder, facts, now_ms, columns));
     }
 
     /// Saves the current state. Returns the same report that was saved.
@@ -669,8 +569,8 @@ impl Session {
     fn warn_about_checkpoint(&mut self, failure: &Failure) {
         if self.failed_saves == 1 {
             let why = self.explain(failure);
-            let line = format!("warning: a checkpoint failed, and will be tried again: {why}");
-            self.terminal.say(&line);
+            let message = format!("a checkpoint failed, and will be tried again: {why}");
+            self.panel.say(&message);
         }
     }
 
@@ -689,7 +589,7 @@ impl Session {
         }
         let failed = stop.reason == StopReason::AnalyzerError;
         if let Some(detail) = &stop.detail {
-            self.terminal.say(&format!("error: {detail}"));
+            self.panel.say(detail);
         }
         let end = End {
             at_ms,
@@ -697,17 +597,17 @@ impl Session {
             stop,
         };
 
+        // Before saving, because a second Ctrl+C ends the tool right there.
+        self.panel.clear();
         hold("PROCESS_ANALYZER_HOLD_FINAL_SAVE");
         let (report, saved) = self.save(Some(&end));
-        let line = match &saved {
-            Ok(()) => format!("Report saved: {}", self.store.path().display()),
-            Err(failure) => format!("error: the final save failed: {}", self.explain(failure)),
-        };
-        self.terminal.say(&line);
-        if let Some(mut report) = report {
-            report.failed_saves = self.failed_saves;
-            report::print_lines(&report.summary(&View::here(false, saved.is_ok())));
+        if let Some(report) = report {
+            report::print_summary(&report, false, saved.is_ok());
         }
+        report::say(&match &saved {
+            Ok(()) => format!("saved {}", self.store.path().display()),
+            Err(failure) => format!("the report could not be saved: {}", self.explain(failure)),
+        });
         if saved.is_ok() && !failed { OK } else { FAILED }
     }
 }
@@ -731,6 +631,15 @@ fn wait_for_exit_cause(target: &linux::Target) -> Exit {
 mod tests {
     use super::*;
     use crate::linux::tests::Fake;
+
+    #[test]
+    fn half_an_interval_late_is_the_limit() {
+        let mut schedule = Schedule::new(1000);
+        assert!(schedule.take(0) && schedule.take(1500));
+        assert_eq!(schedule.skipped, 0);
+        assert!(!schedule.take(2501));
+        assert_eq!(schedule.skipped, 1);
+    }
 
     #[test]
     fn late_samples_keep_their_time_and_missed_ones_are_skipped() {
@@ -773,68 +682,6 @@ mod tests {
         assert!(end.ms_since(&start) < 5000);
         // This machine has not slept in between these two.
         assert!(now().asleep_ms_since(&now()) < 10);
-    }
-
-    /// Samples a made-up target into a recorder, as the loop does.
-    fn step(target: &linux::Target, recorder: &mut Recorder) -> Result<Unavailable, Liveness> {
-        let readings = target.sample()?;
-        let missing = unavailable(&readings);
-        let seq = recorder.taken + 1;
-        let mut sample = crate::timeline::tests::sample(seq, (seq - 1) * 1000);
-        sample.readings = readings;
-        recorder.sample(sample).unwrap();
-        Ok(missing)
-    }
-
-    #[test]
-    fn access_can_be_lost_and_come_back() {
-        let (mut fake, target) = Fake::new("access");
-        let mut recorder = Recorder::new(5000, 1000, 100);
-        assert!(step(&target, &mut recorder).unwrap().is_empty());
-
-        fake.deny("io");
-        let missing = step(&target, &mut recorder).unwrap();
-        assert_eq!(list(&missing), "storage I/O (permission denied)");
-        fake.allow("io");
-        assert!(step(&target, &mut recorder).unwrap().is_empty());
-        let io = recorder.track(Metric::ReadBytes);
-        assert_eq!((io.readings, io.gaps(2000)), (2, (1, 1000)));
-        assert_eq!(recorder.track(Metric::Rss).readings, 3);
-
-        // Losing everything is not an exit. Only the process handle says so.
-        for file in ["io", "stat", "status", "limits", "fd"] {
-            fake.deny(file);
-        }
-        std::fs::remove_file(fake.path.join("42/exe")).unwrap();
-        for _ in 0..3 {
-            let missing = step(&target, &mut recorder).unwrap();
-            assert!(missing.contains_key("CPU") && missing.contains_key("threads"));
-        }
-        assert_eq!(recorder.taken, 6);
-        fake.exit();
-        assert_eq!(step(&target, &mut recorder), Err(Liveness::Exited));
-        assert_eq!(recorder.taken, 6);
-    }
-
-    #[test]
-    fn levels_come_from_real_reads() {
-        let (fake, target) = Fake::new("levels");
-        let level = |target: &linux::Target| {
-            let readings = target.sample().unwrap();
-            if !has_activity(&readings) {
-                return None;
-            }
-            let mut recorder = Recorder::new(5000, 1000, 100);
-            step(target, &mut recorder).unwrap();
-            Some(report::tests::build(&recorder, None).coverage.level)
-        };
-        assert_eq!(level(&target), Some(report::Level::Full));
-        fake.deny("io");
-        assert_eq!(level(&target), Some(report::Level::Partial));
-        for file in ["stat", "status", "limits", "fd"] {
-            fake.deny(file);
-        }
-        assert_eq!(level(&target), None);
     }
 
     #[test]
@@ -893,46 +740,56 @@ mod tests {
         assert_eq!(session.record(&signals).reason, StopReason::IdentityLost);
     }
 
+    /// Report and temporary files that a recording left in a made-up folder.
+    fn left(fake: &Fake) -> Vec<String> {
+        let files = std::fs::read_dir(&fake.path).unwrap();
+        let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        names
+            .filter(|name| name == "report" || name.ends_with(".tmp"))
+            .collect()
+    }
+
     #[test]
-    fn a_recording_needs_one_readable_activity_metric() {
-        let (fake, target) = Fake::new("nothing");
-        for file in ["stat", "status", "limits", "io", "fd"] {
-            fake.deny(file);
-        }
+    fn a_protected_process_is_refused_without_a_file() {
+        let (fake, target) = Fake::new("protected");
+        fake.deny("io");
         let (status, line) = begin(&fake, target, "report").err().unwrap();
         assert_eq!(status, NOT_OBSERVED);
-        assert!(line.contains("cannot be observed") && line.contains("permission denied"));
-        let left = std::fs::read_dir(&fake.path).unwrap();
-        let mut left = left.map(|file| file.unwrap().file_name().into_string().unwrap());
-        assert!(!left.any(|name| name == "report" || name.ends_with(".tmp")));
+        let expected = "42 is protected. It needs sudo, which is not supported yet.";
+        assert_eq!(line, expected);
+        assert!(left(&fake).is_empty());
 
-        // So does a target that exits during the first sample.
+        // So is a target that exits during the first sample.
         let (mut fake, target) = Fake::new("first");
         fake.exit();
         let (status, line) = begin(&fake, target, "report").err().unwrap();
         assert_eq!(status, NOT_OBSERVED);
         assert!(line.contains("exited before the first sample"));
-        assert!(!fake.path.join("report").exists());
+        assert!(left(&fake).is_empty());
     }
 
     #[test]
-    fn losing_all_access_does_not_end_the_recording() {
-        let (mut fake, target) = Fake::new("all-lost");
+    fn a_target_that_becomes_protected_ends_the_recording() {
+        let (fake, target) = Fake::new("becomes-protected");
         let mut session = begin(&fake, target, "report").unwrap();
-        for file in ["stat", "status", "limits", "io", "fd"] {
-            fake.deny(file);
-        }
         let stop = std::thread::scope(|scope| {
             scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(450));
-                fake.exit();
+                std::thread::sleep(Duration::from_millis(250));
+                fake.deny("io");
             });
             session.record(&no_signals())
         });
-        assert_eq!(stop.reason, StopReason::TargetExited);
-        assert!(session.recorder.taken >= 3);
-        assert_eq!(session.recorder.track(Metric::Cpu).readings, 1);
+        assert_eq!(stop.reason, StopReason::Protected);
         assert_eq!(session.finish(stop), OK);
+
+        let (report, text) = crate::store::open(&fake.path.join("report")).unwrap();
+        assert_eq!(report.state, report::State::Complete);
+        assert_eq!(report.stop.unwrap().reason, StopReason::Protected);
+        // The sample that found out is counted, and nothing of it is kept.
+        assert_eq!(report.samples.taken, 3);
+        assert_eq!(report.samples.skipped, 1);
+        assert!(!text.contains("denied") && !text.contains("\"missing\":\""));
+        assert!(report.events.is_empty());
     }
 
     #[test]

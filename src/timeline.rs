@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-const SLOTS: usize = 600;
+pub const SLOTS: usize = 600;
 const RECENT: usize = 600;
 const EVENTS: usize = 1000;
 const PROGRAMS: usize = 32;
@@ -20,6 +20,8 @@ const SHORTEST_SLEEP_MS: u64 = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
+    /// Makes a process protected, so it is never recorded. Reports from before
+    /// that rule can contain it.
     Denied,
     Unsupported,
     Failed,
@@ -34,7 +36,7 @@ pub const REASONS: [Reason; 4] = [
 ];
 
 /// A value, or the reason why there is none. Saved as the plain value, or as
-/// `{"missing": "denied"}`.
+/// `{"missing": "failed"}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Reading<T> {
@@ -138,20 +140,16 @@ impl Metric {
         }
     }
 
-    /// Name shown to people. Metrics that share a source share a label.
-    pub fn label(self) -> &'static str {
+    /// The file that it is read from. Metrics from one file fail together.
+    pub fn source(self) -> &'static str {
         match self {
-            Metric::Cpu => "CPU",
-            Metric::ChildrenCpu => "collected children's CPU",
-            Metric::Rss => "memory (RSS)",
-            Metric::Swap => "swap",
-            Metric::PeakRss => "kernel peak RSS",
-            Metric::Threads => "threads",
-            Metric::Descriptors => "descriptors",
-            Metric::DescriptorLimit => "soft descriptor limit",
-            Metric::ReadBytes | Metric::WriteBytes | Metric::CancelledWriteBytes => "storage I/O",
-            Metric::HostAvailable => "host memory",
-            Metric::HostOomKills => "host out-of-memory kills",
+            Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => "stat",
+            Metric::Rss | Metric::Swap | Metric::PeakRss => "status",
+            Metric::Descriptors => "fd",
+            Metric::DescriptorLimit => "limits",
+            Metric::ReadBytes | Metric::WriteBytes | Metric::CancelledWriteBytes => "io",
+            Metric::HostAvailable => "meminfo",
+            Metric::HostOomKills => "vmstat",
         }
     }
 
@@ -171,8 +169,8 @@ impl Metric {
         matches!(self, Metric::HostAvailable | Metric::HostOomKills)
     }
 
-    /// Activity metrics decide the access level.
-    pub fn is_activity(self) -> bool {
+    /// If the kernel refuses one of these, the process is protected.
+    pub fn is_basic(self) -> bool {
         matches!(
             self,
             Metric::Cpu
@@ -849,8 +847,8 @@ pub mod tests {
     use super::*;
     use Reading::Value;
 
-    pub const DENIED: Reading<u64> = Reading::Missing {
-        missing: Reason::Denied,
+    pub const FAILED: Reading<u64> = Reading::Missing {
+        missing: Reason::Failed,
     };
     const MIB: u64 = 1024 * 1024;
 
@@ -1004,22 +1002,22 @@ pub mod tests {
     }
 
     #[test]
-    fn f4_a_denied_reading_is_not_zero() {
+    fn f4_a_failed_reading_is_not_zero() {
         let mut r = recorder();
         r.width_ms = 10_000;
         add(
             &mut r,
             Metric::Rss,
-            &[(0, Value(100)), (1000, DENIED), (2000, Value(120))],
+            &[(0, Value(100)), (1000, FAILED), (2000, Value(120))],
         );
         for stat in [
             &r.track(Metric::Rss).total,
             &r.slots[0].stats[Metric::Rss as usize],
         ] {
             assert_eq!(values(stat), (2, 100.0, 0, 120.0, 2000, 110.0, 0, 2000));
-            assert_eq!(stat.missing(), BTreeMap::from([(Reason::Denied, 1)]));
+            assert_eq!(stat.missing(), BTreeMap::from([(Reason::Failed, 1)]));
         }
-        assert_eq!(r.recent[1].values[Metric::Rss as usize], DENIED);
+        assert_eq!(r.recent[1].values[Metric::Rss as usize], FAILED);
     }
 
     #[test]
@@ -1053,7 +1051,7 @@ pub mod tests {
     fn f8_no_rate_across_a_gap() {
         let r = record(
             Metric::Cpu,
-            &[(0, Value(1000)), (1000, DENIED), (2000, Value(1150))],
+            &[(0, Value(1000)), (1000, FAILED), (2000, Value(1150))],
         );
         let track = r.track(Metric::Cpu);
         assert_eq!(track.total.n, 0);
@@ -1063,7 +1061,7 @@ pub mod tests {
             events(&r),
             [Event::Gap {
                 metric: "cpu_ticks".into(),
-                reason: Reason::Denied,
+                reason: Reason::Failed,
                 start_ms: 1000,
                 end_ms: 2000
             }]
@@ -1098,7 +1096,7 @@ pub mod tests {
     #[test]
     fn f10a_old_gaps_are_counted_when_discarded() {
         let readings: Vec<_> = (0..2003)
-            .map(|i| (i * 1000, if i % 2 == 1 { DENIED } else { Value(1) }))
+            .map(|i| (i * 1000, if i % 2 == 1 { FAILED } else { Value(1) }))
             .collect();
         let r = record(Metric::Rss, &readings);
         let log = r.events(r.last_ms);
@@ -1195,7 +1193,7 @@ pub mod tests {
 
     #[test]
     fn programs_and_names_are_told_apart() {
-        let denied = || Reading::missing(Reason::Denied);
+        let denied = || Reading::missing(Reason::Failed);
         let steps = [
             ("sh", exe(1)),
             ("sh", exe(2)),       // another program with the same name
@@ -1300,15 +1298,15 @@ pub mod tests {
 
     #[test]
     fn a_changed_reason_starts_another_gap() {
-        let failed = Reading::missing(Reason::Failed);
-        let r = record(Metric::Rss, &[(0, DENIED), (1000, failed)]);
+        let ended = Reading::missing(Reason::MainThreadExited);
+        let r = record(Metric::Rss, &[(0, FAILED), (1000, ended)]);
         // The second gap is still open, and lasts until the time asked for.
         let log = r.events(5000);
         assert_eq!(
             log.kept,
             [
-                gap(Metric::Rss, Reason::Denied, 0, 1000),
-                gap(Metric::Rss, Reason::Failed, 1000, 5000)
+                gap(Metric::Rss, Reason::Failed, 0, 1000),
+                gap(Metric::Rss, Reason::MainThreadExited, 1000, 5000)
             ]
         );
         assert_eq!(r.track(Metric::Rss).gaps(5000), (2, 5000));
@@ -1340,7 +1338,7 @@ pub mod tests {
             sample.readings.values[Metric::Cpu as usize] = Value(1000 - i % 7);
             sample.readings.values[Metric::PeakRss as usize] = Value(1000 - i % 5);
             if i % 2 == 1 {
-                sample.readings.values[Metric::Swap as usize] = DENIED;
+                sample.readings.values[Metric::Swap as usize] = FAILED;
             }
             r.sample(sample).unwrap();
         }

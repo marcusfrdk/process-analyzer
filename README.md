@@ -26,13 +26,13 @@ This keeps your saved reports.
 ## Usage
 
 ```sh
-process-analyzer PID                  # record until Ctrl+C
-process-analyzer PID --duration 10m   # record for ten minutes
-process-analyzer report last          # show the latest report
-process-analyzer report list          # list all reports
+pa PID                  # record until Ctrl+C
+pa PID --duration 10m   # record for ten minutes
+pa report last          # show the latest report
+pa report list          # list all reports
 ```
 
-Reports are saved in `~/.local/share/process-analyzer/reports/`. See `process-analyzer --help` for all options.
+Reports are saved in `~/.local/share/process-analyzer/reports/`. See `pa --help` for all options.
 
 ## Development
 
