@@ -14,20 +14,22 @@ use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
+use crate::gpu;
 use crate::linux::{self, Exit, Gone, Liveness, NoExit, OpenError};
 use crate::report::{
-    self, Analyzer, End, Facts, Figure, Line, Report, Settings, Stop, StopReason, Target, Use, Utc,
+    self, Analyzer, End, Facts, Figure, Gpu, Line, Report, Settings, Stop, StopReason, Target, Use,
+    Utc,
 };
 use crate::split::{self, Broken, Connection, User};
 use crate::store::{Failure, Store};
-use crate::timeline::{Reading, Readings, Reason, Recorder, Running, Sample};
+use crate::timeline::{Metric, Reading, Readings, Reason, Recorder, Running, Sample};
 
 pub const OK: u8 = 0;
 pub const FAILED: u8 = 1;
 pub const USAGE: u8 = 2;
 pub const NOT_OBSERVED: u8 = 3;
 
-const CHILDREN_MS: u64 = 30_000;
+const CHECK_MS: u64 = 30_000;
 const EXIT_CAUSE_WAIT: Duration = Duration::from_secs(2);
 const EXIT_CAUSE_STEP: Duration = Duration::from_millis(20);
 /// One tick of the usual CPU clock, which hides anything shorter.
@@ -124,11 +126,13 @@ pub struct Now {
     utc_ms: i64,
 }
 
+pub fn read_clock(clock: ClockId) -> u64 {
+    let time = clock_gettime(clock);
+    time.tv_sec.unsigned_abs() * 1_000_000_000 + time.tv_nsec.unsigned_abs()
+}
+
 fn now() -> Now {
-    let read = |clock| {
-        let time = clock_gettime(clock);
-        time.tv_sec.unsigned_abs() * 1_000_000_000 + time.tv_nsec.unsigned_abs()
-    };
+    let read = read_clock;
     let mut tries = 0;
     loop {
         let awake_ns = read(ClockId::Monotonic);
@@ -271,13 +275,19 @@ pub struct Start {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct Check {
+    pub children: Reading<Running>,
+    pub card: Reading<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Taken {
     pub number: u64,
     pub at: Now,
     pub skipped: u64,
     pub late: u64,
     pub readings: Readings,
-    pub children: Option<Reading<Running>>,
+    pub check: Option<Check>,
     pub collector: Option<Use>,
 }
 
@@ -288,7 +298,7 @@ pub struct Closing {
     pub taken: u64,
     pub skipped: u64,
     pub dropped: u64,
-    pub children: Option<Reading<Running>>,
+    pub check: Option<Check>,
     pub collector: Option<Use>,
 }
 
@@ -330,7 +340,7 @@ struct Session<'a> {
     schedule: Schedule,
     start: Now,
     taken: u64,
-    next_children_ms: u64,
+    next_check_ms: u64,
 }
 
 pub fn run(options: Options, user: Option<User>) -> u8 {
@@ -393,7 +403,7 @@ impl Session<'_> {
             schedule: Schedule::new(interval_ms),
             start: now(),
             taken: 0,
-            next_children_ms: 0,
+            next_check_ms: 0,
         }
     }
 
@@ -495,10 +505,10 @@ impl Session<'_> {
         }
         self.taken += 1;
         let t_ms = at.ms_since(&self.start);
-        let mut children = None;
-        if t_ms >= self.next_children_ms {
-            self.next_children_ms = (t_ms / CHILDREN_MS + 1) * CHILDREN_MS;
-            children = self.children();
+        let mut check = None;
+        if t_ms >= self.next_check_ms {
+            self.next_check_ms = (t_ms / CHECK_MS + 1) * CHECK_MS;
+            check = self.check();
         }
         let mut taken = Taken {
             number: self.taken,
@@ -506,7 +516,7 @@ impl Session<'_> {
             skipped: self.schedule.skipped,
             late: self.schedule.late,
             readings,
-            children,
+            check,
             collector: None,
         };
         match &mut self.output {
@@ -520,8 +530,11 @@ impl Session<'_> {
         }
     }
 
-    fn children(&self) -> Option<Reading<Running>> {
-        let found = self.target.children();
+    fn check(&self) -> Option<Check> {
+        let found = Check {
+            children: self.target.children(),
+            card: self.target.has_card(),
+        };
         // Once the target is gone, its children have other parents, and its
         // PID may belong to another process.
         (self.target.liveness() == Liveness::Alive).then_some(found)
@@ -547,13 +560,13 @@ impl Session<'_> {
         };
         let at_ms = at.ms_since(&self.start);
         self.schedule.finish(at_ms.min(self.duration_ms));
-        let children = match stop.reason {
+        let check = match stop.reason {
             StopReason::TargetExited => {
                 stop.exit = Some(wait_for_exit_cause(&self.target, self.signals));
                 None
             }
             StopReason::IdentityLost => None,
-            _ => self.children(),
+            _ => self.check(),
         };
         let mut closing = Closing {
             at,
@@ -561,7 +574,7 @@ impl Session<'_> {
             taken: self.taken,
             skipped: self.schedule.skipped,
             dropped: 0,
-            children,
+            check,
             collector: None,
         };
         match self.output {
@@ -574,7 +587,7 @@ impl Session<'_> {
     }
 }
 
-fn own_use(report_bytes_written: u64) -> Use {
+pub fn own_use(report_bytes_written: u64) -> Use {
     let cpu = clock_gettime(ClockId::ProcessCPUTime);
     Use {
         cpu_ms: Figure(cpu.tv_sec as f64 * 1e3 + cpu.tv_nsec as f64 / 1e6),
@@ -593,6 +606,7 @@ pub struct Writer {
     last_good: Option<Utc>,
     own_start_ticks: u64,
     collector: Option<Use>,
+    gpu_reader: Option<gpu::Reader>,
     connection: Option<OwnedFd>,
 }
 
@@ -631,6 +645,7 @@ impl Writer {
                     ticks_per_second,
                     cpu_resolution_percent: report::cpu_resolution(ticks_per_second, interval_ms),
                 },
+                gpu: Gpu::default(),
             },
             store,
             panel: Panel::new(options.quiet),
@@ -639,6 +654,7 @@ impl Writer {
             last_good: None,
             own_start_ticks: linux::own_start_ticks()?,
             collector: None,
+            gpu_reader: None,
             connection,
         })
     }
@@ -655,13 +671,42 @@ impl Writer {
         self.start = Some(start);
     }
 
+    fn add_check(&mut self, at: &Now, found: Check) {
+        let t_ms = self.start.map_or(0, |start| at.ms_since(&start));
+        self.recorder.children(t_ms, at.utc_ms, found.children);
+        if self.facts.gpu.used != Reading::Value(true) {
+            self.facts.gpu.used = found.card;
+        }
+    }
+
+    fn read_gpu(&mut self, at: &Now, readings: &mut Readings) {
+        let gpu = &mut self.facts.gpu;
+        if gpu.used != Reading::Value(true) {
+            return;
+        }
+        let pid = self.facts.target.pid;
+        let reader = &mut self.gpu_reader;
+        let reader = reader.get_or_insert_with(|| gpu::Reader::start(pid));
+        let interval_ms = self.facts.settings.interval_ms;
+        let t_ms = self.start.map_or(0, |start| at.ms_since(&start));
+        let planned_ms = t_ms / interval_ms * interval_ms;
+        if let Some([used, memory]) = reader.read(planned_ms, at.awake_ns, gpu) {
+            readings.values[Metric::Gpu as usize] = used;
+            readings.values[Metric::GpuMemory as usize] = memory;
+        }
+    }
+
     /// An error means that no report could be created.
-    pub fn take(&mut self, taken: Taken) -> Result<(), String> {
+    pub fn take(&mut self, mut taken: Taken) -> Result<(), String> {
         let is_first = self.start.is_none();
         if is_first {
             self.begin(taken.at, &taken.readings);
         }
         let start = self.start.unwrap_or(taken.at);
+        if let Some(found) = taken.check {
+            self.add_check(&taken.at, found);
+        }
+        self.read_gpu(&taken.at, &mut taken.readings);
         let (t_ms, utc_ms) = (taken.at.ms_since(&start), taken.at.utc_ms);
         let sample = Sample {
             seq: taken.number,
@@ -676,9 +721,6 @@ impl Writer {
             .recorder
             .sample(sample)
             .map_err(|_| "a sample belongs to another process.".to_string())?;
-        if let Some(found) = taken.children {
-            self.recorder.children(t_ms, utc_ms, found);
-        }
         self.collector = taken.collector;
         if !is_due {
             return Ok(());
@@ -720,19 +762,20 @@ impl Writer {
         let saved_utc_ms = now().utc_ms;
         let writer = own_use(self.store.bytes_written);
         let collector = self.collector.clone();
+        let gpu_reader = self.gpu_reader.as_ref();
+        let gpu_reader = gpu_reader.and_then(|reader| reader.own.clone());
+        let others = [&collector, &gpu_reader].into_iter().flatten();
+        let is_alone = others.clone().next().is_none();
         let analyzer = Analyzer {
             pid: std::process::id(),
             start_ticks: self.own_start_ticks,
             boot_id: self.facts.target.boot_id.clone(),
-            total: match &collector {
-                Some(collector) => collector.plus(&writer),
-                None => writer.clone(),
-            },
-            peak_memory_is: collector
-                .is_some()
-                .then(|| "the sum of two separate peaks, which is an upper limit".into()),
-            writer: collector.is_some().then_some(writer),
+            total: others.fold(writer.clone(), |sum, other| sum.plus(other)),
+            peak_memory_is: (!is_alone)
+                .then(|| "the sum of separate peaks, which is an upper limit".into()),
+            writer: (!is_alone).then_some(writer),
             collector,
+            gpu_reader,
             final_save_included: false,
         };
         let mut built = None;
@@ -794,14 +837,17 @@ impl Writer {
         let Some(start) = self.start else {
             return FAILED;
         };
+        if let Some(reader) = &mut self.gpu_reader {
+            reader.stop();
+        }
         self.recorder
             .close(closing.as_ref().map(|closing| closing.taken));
         let end = match closing {
             Some(closing) => {
                 let at_ms = closing.at.ms_since(&start);
                 self.recorder.skipped = closing.skipped;
-                if let Some(found) = closing.children {
-                    self.recorder.children(at_ms, closing.at.utc_ms, found);
+                if let Some(found) = closing.check {
+                    self.add_check(&closing.at, found);
                 }
                 self.collector = closing.collector;
                 End {
@@ -834,6 +880,9 @@ impl Writer {
                 Ok(()) => format!("saved {}", self.store.path().display()),
                 Err(failure) => format!("the report could not be saved: {}", self.explain(failure)),
             });
+        }
+        if let Some(reader) = self.gpu_reader.take() {
+            reader.wait();
         }
         let is_ordinary = !matches!(
             end.stop.reason,

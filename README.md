@@ -1,6 +1,6 @@
 # Process Analyzer
 
-Records the CPU, memory, threads, file descriptors and disk I/O of a running Linux process, and saves a report.
+Records the CPU, memory, threads, file descriptors, disk I/O and NVIDIA GPU use of a running Linux process, and saves a report.
 
 ## Requirements
 

@@ -3,6 +3,7 @@ compile_error!(
     "process-analyzer only supports Linux. It reads /proc and uses Linux process handles."
 );
 
+mod gpu;
 mod linux;
 mod record;
 mod report;
@@ -203,6 +204,7 @@ fn main() -> ExitCode {
                 Role::Ordinary => record::run(options, None),
                 Role::Root(user) => record::run(options, Some(user)),
                 Role::Copy(_) => split::write(options),
+                Role::GpuReader => gpu::serve(pid),
             }
         }
         (None, None) => USAGE,

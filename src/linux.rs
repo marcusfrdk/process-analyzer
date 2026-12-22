@@ -9,6 +9,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use serde::{Deserialize, Serialize};
 
+use crate::gpu;
 use crate::timeline::{Child, Exe, METRICS, Metric, Reading, Readings, Reason, Running, Values};
 
 /// From the kernel's `sched.h`.
@@ -405,6 +406,8 @@ impl Target {
         );
         set(Metric::HostAvailable, size(&meminfo, "MemAvailable:"));
         set(Metric::HostOomKills, number(&vmstat, "oom_kill "));
+        set(Metric::Gpu, Reading::missing(Reason::NotDue));
+        set(Metric::GpuMemory, Reading::missing(Reason::NotDue));
 
         let exe = match main_thread_exited {
             true => Reading::missing(Reason::MainThreadExited),
@@ -517,13 +520,32 @@ impl Target {
         Reading::Value(children.into_iter().collect())
     }
 
+    pub fn has_card(&self) -> Reading<bool> {
+        let look = || -> Result<bool, Errno> {
+            let folder = open_folder(&self.folder, "fd")?;
+            for entry in Dir::read_from(&folder)? {
+                match rustix::fs::readlinkat(&folder, entry?.file_name(), Vec::new()) {
+                    Ok(path) if gpu::is_card(path.as_bytes()) => return Ok(true),
+                    // Closed since, or one of the two dots.
+                    Ok(_) | Err(Errno::NOENT | Errno::INVAL) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(false)
+        };
+        match look() {
+            Ok(found) => Reading::Value(found),
+            Err(error) => Reading::missing(side_reason(error)),
+        }
+    }
+
     pub fn exit_cause(&self) -> Option<Exit> {
         interpret_exit(pidfd_info(&self.pidfd))
     }
 }
 
 /// A pidfd becomes readable when the whole process has exited.
-fn liveness(pidfd: &OwnedFd) -> Liveness {
+pub fn liveness(pidfd: &OwnedFd) -> Liveness {
     let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
     let now = Timespec::try_from(Duration::ZERO).unwrap_or_default();
     match poll(&mut fds, Some(&now)) {
@@ -698,6 +720,11 @@ pub mod tests {
         /// The writing end of a pipe without a reader reports only an error.
         pub fn break_handle(&mut self) {
             self.pidfd = std::io::pipe().unwrap().1.into();
+            // A program that another test starts right now can hold the reading
+            // end for a moment.
+            while self.liveness() != Liveness::Unknown {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -731,7 +758,11 @@ pub mod tests {
             (Metric::HostAvailable, 7 * 1024),
             (Metric::HostOomKills, 2),
         ];
-        assert_eq!(expected.len(), METRICS.len());
+        let gpu = [Metric::Gpu, Metric::GpuMemory];
+        assert_eq!(expected.len() + gpu.len(), METRICS.len());
+        for metric in gpu {
+            assert_eq!(get(&readings, metric).reason(), Some(Reason::NotDue));
+        }
         for (metric, value) in expected {
             assert_eq!(get(&readings, metric), &Reading::Value(value), "{metric:?}");
         }
@@ -799,6 +830,19 @@ pub mod tests {
     }
 
     #[test]
+    fn an_open_card_is_found() {
+        let (fake, target) = Fake::new("card");
+        assert_eq!(target.has_card(), Reading::Value(false));
+        let folder = fake.path.join("42/fd");
+        symlink("/dev/nvidiactl", folder.join("3")).unwrap();
+        assert_eq!(target.has_card(), Reading::Value(false));
+        symlink("/dev/nvidia1", folder.join("4")).unwrap();
+        assert_eq!(target.has_card(), Reading::Value(true));
+        fake.deny("fd");
+        assert_eq!(target.has_card(), Reading::missing(Reason::Failed));
+    }
+
+    #[test]
     fn an_ended_main_thread_is_not_zero_memory() {
         let (fake, target) = Fake::new("zombie");
         fake.write("42/stat", &STAT.replace(") S ", ") Z "));
@@ -808,6 +852,7 @@ pub mod tests {
             let expected = match metric {
                 Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => None,
                 Metric::HostAvailable | Metric::HostOomKills => None,
+                Metric::Gpu | Metric::GpuMemory => Some(Reason::NotDue),
                 _ => Some(Reason::MainThreadExited),
             };
             assert_eq!(get(&readings, metric).reason(), expected, "{metric:?}");
@@ -987,7 +1032,7 @@ pub mod tests {
         assert_eq!(target.start_ticks, parse_stat(&stat).unwrap().start_ticks);
 
         let readings = target.sample().unwrap();
-        for metric in METRICS {
+        for metric in METRICS.into_iter().filter(|metric| !metric.is_gpu()) {
             assert!(
                 get(&readings, metric).value().is_some(),
                 "{metric:?}: {:?}",

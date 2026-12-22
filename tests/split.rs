@@ -133,7 +133,7 @@ fn both_processes_share_the_work() {
     assert_eq!(analyzer["collector"]["report_bytes_written"], 0);
     assert!(analyzer["collector"]["cpu_ms"].as_f64().unwrap() > 0.0);
     let label = analyzer["peak_memory_is"].as_str().unwrap();
-    assert!(label.contains("sum of two separate peaks") && label.contains("upper limit"));
+    assert!(label.contains("sum of separate peaks") && label.contains("upper limit"));
 }
 
 #[test]

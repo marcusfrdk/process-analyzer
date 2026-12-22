@@ -199,7 +199,8 @@ fn quiet_prints_one_line_and_the_summary() {
         "Read",
         "Write",
     ];
-    let labels: Vec<_> = ended.out.lines().skip(3).collect();
+    let table = ended.out.lines().skip(3);
+    let labels: Vec<_> = table.take_while(|line| !line.is_empty()).collect();
     assert_eq!(labels.len(), rows.len(), "{}", ended.out);
     for (line, row) in labels.iter().zip(rows) {
         assert!(line.trim_start().starts_with(row), "{line}");

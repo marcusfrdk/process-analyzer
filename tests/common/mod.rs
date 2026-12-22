@@ -326,6 +326,85 @@ impl Drop for Target {
     }
 }
 
+/// A folder with a made-up card and a stand-in for NVIDIA's library.
+pub struct Cards<'a>(&'a Home);
+
+impl Cards<'_> {
+    pub fn new(home: &Home) -> Cards<'_> {
+        fs::write(home.0.join("nvidia0"), "").unwrap();
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/nvml.c");
+        let mut compiler = Command::new("cc");
+        compiler.args(["-shared", "-fPIC", "-Wall", "-Werror", source, "-o"]);
+        let library = home.0.join("libnvidia-ml.so.1");
+        assert!(compiler.arg(library).status().unwrap().success());
+        Cards(home)
+    }
+
+    pub fn user(&self) -> Target {
+        let card = self.0.0.join("nvidia0");
+        Target::shell(&format!("exec 5<'{}'; echo ready; read x", card.display()))
+    }
+
+    pub fn behave(&self, how: &str, target: u32) -> impl FnOnce(&mut Command) {
+        let (folder, how) = (self.0.0.clone(), how.to_string());
+        move |command| {
+            command
+                .env("PROCESS_ANALYZER_TEST_GPU", &folder)
+                .env("FAKE_WAITING", folder.join("waiting"))
+                .env("FAKE_PID", target.to_string())
+                .env("FAKE_GPU", how);
+        }
+    }
+}
+
+pub fn children(parent: u32) -> Vec<u32> {
+    let folders = fs::read_dir("/proc").unwrap().flatten();
+    let pids = folders.filter_map(|folder| folder.file_name().to_str()?.parse().ok());
+    let is_child = |pid: &u32| {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let rest = stat.rsplit(") ").next().unwrap_or_default();
+        rest.split(' ').nth(1) == Some(&parent.to_string())
+    };
+    pids.filter(is_child).collect()
+}
+
+/// The process that `parent` started to read the card, and when it started.
+pub fn gpu_reader(parent: u32) -> (u32, u64) {
+    let is_reader = |pid: &u32| {
+        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        line.starts_with(b"pa-gpu\0")
+    };
+    let reader = wait_for("the GPU reader", || {
+        children(parent).into_iter().find(is_reader)
+    });
+    (reader, start_ticks(reader))
+}
+
+pub fn status(pid: u32, field: &str) -> Vec<String> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let mut lines = status.lines();
+    let values = lines.find_map(|line| line.strip_prefix(field)?.strip_prefix(':'));
+    let values = values.expect(field).split_whitespace();
+    values.map(String::from).collect()
+}
+
+/// Only this process may load the library, and only without any privilege.
+pub fn check_gpu_reader(reader: u32, others: &[u32], uid: u32) {
+    let has_library = |pid: u32| {
+        let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+        maps.contains("libnvidia-ml")
+    };
+    wait_for("the library", || has_library(reader).then_some(()));
+    for other in others {
+        assert!(!has_library(*other), "{other}");
+    }
+    assert_eq!(status(reader, "Uid"), vec![uid.to_string(); 4]);
+    for field in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+        assert_eq!(status(reader, field), ["0000000000000000"], "{field}");
+    }
+    assert_eq!(status(reader, "NoNewPrivs"), ["1"]);
+}
+
 pub struct Hold(PathBuf);
 
 pub const FIRST_SAMPLE: &str = "PROCESS_ANALYZER_HOLD_FIRST_SAMPLE";

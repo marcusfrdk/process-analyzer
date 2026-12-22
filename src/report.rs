@@ -109,6 +109,9 @@ pub struct Analyzer {
     pub collector: Option<Use>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer: Option<Use>,
+    /// As of its last answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_reader: Option<Use>,
     /// Always false: a file cannot contain the cost of writing itself.
     pub final_save_included: bool,
 }
@@ -276,6 +279,40 @@ pub struct Children {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Card {
+    pub name: Reading<String>,
+    pub memory_bytes: Reading<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Gpu {
+    /// Whether the target had a card open at any check.
+    pub used: Reading<bool>,
+    /// Whether the driver ever knew it as a program that uses a card.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub listed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<Card>,
+    /// The latest reason why a reading is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl Default for Gpu {
+    fn default() -> Self {
+        Gpu {
+            used: Reading::missing(Reason::Failed),
+            listed: false,
+            driver: None,
+            cards: Vec::new(),
+            problem: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Host {
     pub totals: BTreeMap<Name, Total>,
     pub timeline: Vec<TimelineSlot>,
@@ -352,6 +389,9 @@ pub struct Report {
     pub kernel_peak: KernelPeak,
     pub programs: Vec<Program>,
     pub children: Children,
+    /// Absent in reports from before this was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<Gpu>,
     pub host: Host,
     pub slot_fields: Vec<Name>,
     pub timeline: Vec<TimelineSlot>,
@@ -364,6 +404,7 @@ pub struct Facts {
     pub target: Target,
     pub settings: Settings,
     pub system: System,
+    pub gpu: Gpu,
 }
 
 pub struct End {
@@ -425,10 +466,11 @@ impl Report {
             let wanted =
                 move |metric: &Metric| metric.is_host() == host && *metric != Metric::ChildrenCpu;
             let totals = METRICS.into_iter().filter(wanted);
+            let totals = totals.filter(|metric| recorder.was_due(*metric));
             totals.map(|metric| (metric.name().into(), whole(metric)))
         };
         let slots = |host| {
-            let slot = move |slot| timeline_slot(slot, recorder.width_ms, host);
+            let slot = move |slot| timeline_slot(slot, recorder, host);
             recorder.slots.iter().map(slot).collect()
         };
         let recent = |host| {
@@ -514,6 +556,7 @@ impl Report {
                 names: children.names.clone(),
                 collected_cpu: whole(Metric::ChildrenCpu),
             },
+            gpu: Some(facts.gpu.clone()),
             host: Host {
                 totals: named(true).collect(),
                 timeline: slots(true),
@@ -556,10 +599,12 @@ fn raw_readings(values: &Values, host: bool) -> BTreeMap<Name, Reading<u64>> {
         .into_iter()
         .filter(|metric| metric.is_host() == host)
         .map(|metric| (metric.raw_name().into(), values[metric as usize].clone()))
+        .filter(|(_, reading)| reading.reason() != Some(Reason::NotDue))
         .collect()
 }
 
-fn timeline_slot(slot: &Slot, width_ms: u64, host: bool) -> TimelineSlot {
+fn timeline_slot(slot: &Slot, recorder: &Recorder, host: bool) -> TimelineSlot {
+    let width_ms = recorder.width_ms;
     let figures = |metric: Metric| {
         let stat = &slot.stats[metric as usize];
         let value = |point: Option<Point>| point.map(|point| Figure(point.value));
@@ -584,7 +629,7 @@ fn timeline_slot(slot: &Slot, width_ms: u64, host: bool) -> TimelineSlot {
         mixed_programs: slot.mixed_programs,
         figures: METRICS
             .into_iter()
-            .filter(|metric| metric.is_host() == host)
+            .filter(|metric| metric.is_host() == host && recorder.was_due(*metric))
             .map(|metric| (metric.name().into(), figures(metric)))
             .collect(),
     }
@@ -592,7 +637,7 @@ fn timeline_slot(slot: &Slot, width_ms: u64, host: bool) -> TimelineSlot {
 
 fn coverage(recorder: &Recorder, target: &Target) -> Coverage {
     let mut metrics: BTreeMap<Name, MetricCoverage> = BTreeMap::new();
-    for metric in METRICS {
+    for metric in METRICS.into_iter().filter(|m| recorder.was_due(*m)) {
         let track = recorder.track(metric);
         let missing = track.total.missing();
         metrics.insert(
@@ -742,7 +787,7 @@ fn plural(count: u64, one: &str, many: &str) -> String {
 }
 
 type RowKind = (&'static str, Metric, fn(f64) -> String);
-const ROWS: [RowKind; 7] = [
+const ROWS: [RowKind; 9] = [
     ("CPU", Metric::Cpu, percent),
     ("Memory", Metric::Rss, bytes),
     ("Swap", Metric::Swap, bytes),
@@ -750,6 +795,8 @@ const ROWS: [RowKind; 7] = [
     ("Descriptors", Metric::Descriptors, count),
     ("Read", Metric::ReadBytes, rate),
     ("Write", Metric::WriteBytes, rate),
+    ("GPU", Metric::Gpu, percent),
+    ("GPU memory", Metric::GpuMemory, bytes),
 ];
 const COLUMN: usize = 11;
 const WIDEST: usize = 100;
@@ -860,6 +907,26 @@ fn header(label: Option<&str>, name: &str, pid: u32, right: String, width: usize
     vec![line]
 }
 
+enum Step {
+    Read(Option<f64>),
+    NotDue,
+}
+
+impl Step {
+    fn new(metric: Metric, readings: u64, has_missing: bool, highest: Option<f64>) -> Step {
+        match metric.is_gpu() && readings == 0 && !has_missing {
+            true => Step::NotDue,
+            false => Step::Read(highest),
+        }
+    }
+}
+
+fn rows(gpu: Option<&Gpu>) -> impl Iterator<Item = RowKind> {
+    let has_gpu = gpu.is_some_and(|gpu| gpu.listed);
+    let rows = ROWS.into_iter();
+    rows.filter(move |(_, metric, _)| has_gpu || !metric.is_gpu())
+}
+
 struct Row {
     label: &'static str,
     figures: Vec<String>,
@@ -884,7 +951,7 @@ impl Row {
         &mut self,
         range: Option<(f64, f64)>,
         has_failed: bool,
-        found: impl Iterator<Item = (u64, Option<f64>)>,
+        found: impl Iterator<Item = (u64, Step)>,
         slots: u64,
     ) {
         if range.is_none_or(|(min, max)| min == max && !has_failed) {
@@ -892,10 +959,14 @@ impl Row {
         }
         // An opened report can contain anything, so this has a limit.
         self.slots = vec![None; slots.min(SLOTS as u64) as usize];
-        for (index, highest) in found {
+        let mut before = None;
+        for (index, step) in found {
+            if let Step::Read(highest) = step {
+                before = highest;
+            }
             let slot = usize::try_from(index).ok();
             if let Some(slot) = slot.and_then(|index| self.slots.get_mut(index)) {
-                *slot = highest;
+                *slot = before;
             }
         }
     }
@@ -973,9 +1044,11 @@ fn soft_limit(limit: Option<f64>) -> String {
 
 pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) -> Vec<Line> {
     let width = columns.min(WIDEST);
-    let latest = recorder.recent.back();
     let value = |metric: Metric| {
-        let latest = latest?;
+        let was_due = |sample: &&crate::timeline::RecentSample| {
+            sample.values[metric as usize].reason() != Some(Reason::NotDue)
+        };
+        let latest = recorder.recent.iter().rev().find(was_due)?;
         if metric.is_counter() {
             // An earlier rate is not the current one.
             let rate = recorder.track(metric).total.last?;
@@ -984,17 +1057,21 @@ pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) ->
         latest.values[metric as usize].value().map(|v| *v as f64)
     };
     let slots = recorder.slots.last().map_or(0, |slot| slot.index + 1);
-    let rows = ROWS.map(|(label, metric, show)| {
+    let rows = rows(Some(&facts.gpu)).map(|(label, metric, show)| {
         let stat = &recorder.track(metric).total;
         let mut row = Row::new(label, vec![value(metric).map(show)]);
-        let found = recorder.slots.iter();
-        let found = found.map(|slot| (slot.index, slot.stats[metric as usize].max));
+        let found = recorder.slots.iter().map(|slot| {
+            let stat = &slot.stats[metric as usize];
+            let highest = stat.max.map(|max| max.value);
+            let has_missing = !stat.missing().is_empty();
+            (slot.index, Step::new(metric, stat.n, has_missing, highest))
+        });
         row.chart(
             stat.min
                 .zip(stat.max)
                 .map(|(min, max)| (min.value, max.value)),
             !stat.missing().is_empty(),
-            found.map(|(index, max)| (index, max.map(|max| max.value))),
+            found,
             slots.max(now_ms / recorder.width_ms + 1),
         );
         if metric == Metric::Descriptors && value(metric).is_some() {
@@ -1002,6 +1079,7 @@ pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) ->
         }
         row
     });
+    let rows: Vec<Row> = rows.collect();
 
     let mut time = clock(now_ms);
     if let Some(duration_ms) = facts.settings.duration_ms {
@@ -1070,7 +1148,7 @@ impl Report {
     pub fn summary(&self, view: &View) -> Vec<Line> {
         let width = view.columns.min(WIDEST);
         let slot_ms = self.resolution.slot_ms.max(1);
-        let rows = ROWS.map(|(label, metric, show)| {
+        let rows = rows(self.gpu.as_ref()).map(|(label, metric, show)| {
             let Some(total) = self.total(metric) else {
                 return Row::new(label, vec![None; 3]);
             };
@@ -1085,9 +1163,14 @@ impl Report {
                 point(total.min).zip(point(total.max)),
                 !total.missing.is_empty(),
                 self.timeline.iter().map(|slot| {
-                    let figures = slot.figures.get(metric.name());
-                    let highest = figures.and_then(|figures| figures.3);
-                    (slot.start_ms / slot_ms, highest.map(|highest| highest.0))
+                    let step = match slot.figures.get(metric.name()) {
+                        Some(SlotFigures(n, _, _, highest, .., missing)) => {
+                            let highest = highest.map(|highest| highest.0);
+                            Step::new(metric, *n, !missing.is_empty(), highest)
+                        }
+                        None => Step::Read(None),
+                    };
+                    (slot.start_ms / slot_ms, step)
                 }),
                 self.duration_ms / slot_ms + 1,
             );
@@ -1097,6 +1180,7 @@ impl Report {
             }
             row
         });
+        let rows: Vec<Row> = rows.collect();
 
         let started = self.started_utc.local(&view.tz, "%-d %b %Y %H:%M");
         let time = format!("{started} · {}", length(self.duration_ms));
@@ -1163,6 +1247,10 @@ impl Report {
         if gaps.count > 0 {
             let count = plural(gaps.count, "gap", "gaps");
             note(format!("{count}, {} in total", length(gaps.total_ms)));
+        }
+        let gpu = self.gpu.as_ref();
+        if gpu.is_some_and(|gpu| !gpu.listed && gpu.problem.is_some()) {
+            note("GPU not readable".into());
         }
         let changes = self.events.iter().filter_map(|event| match event {
             Event::ProgramChange { at_ms, .. } => Some(clock(*at_ms)),
@@ -1254,6 +1342,7 @@ pub mod tests {
                 ticks_per_second: 100,
                 cpu_resolution_percent: cpu_resolution(100, 1000),
             },
+            gpu: Gpu::default(),
         }
     }
 
@@ -1270,6 +1359,7 @@ pub mod tests {
             peak_memory_is: None,
             collector: None,
             writer: None,
+            gpu_reader: None,
             final_save_included: false,
         }
     }
@@ -1441,6 +1531,7 @@ pub mod tests {
             "children/running/min",
             "children/running/max",
             "children/running/last",
+            "gpu/used",
             "children/names",
             "children/collected_cpu/change",
             "children/last_check_utc",
@@ -1451,7 +1542,9 @@ pub mod tests {
         ] {
             assert!(json.pointer(&format!("/{part}")).is_some(), "{part}");
         }
+        let gpu = serde_json::to_value(build(&with_gpu(), None)).unwrap();
         for metric in METRICS {
+            let json = if metric.is_gpu() { &gpu } else { &json };
             let totals = match metric {
                 Metric::ChildrenCpu => json["children"]["collected_cpu"].clone(),
                 _ if metric.is_host() => json["host"]["totals"][metric.name()].clone(),
@@ -1600,7 +1693,8 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let text = print(&panel(&recorder, &facts, 2_500, 77));
         let labels: Vec<_> = text.lines().skip(2).map(|line| &line[2..13]).collect();
         let labels: Vec<_> = labels.iter().map(|label| label.trim()).collect();
-        assert_eq!(labels, ROWS.map(|(label, ..)| label));
+        let expected: Vec<_> = rows(None).map(|(label, ..)| label).collect();
+        assert_eq!(labels, expected);
         assert!(text.lines().next().unwrap().starts_with("target 42 "));
         assert!(text.lines().next().unwrap().ends_with(" 0:00:02"));
         assert_eq!(row(&text, "Memory"), "Memory         4.0 MiB  ▃·█");
@@ -1615,6 +1709,91 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let cpu = [Reading::Value(1), Reading::Value(9), FAILED];
         let text = print(&panel(&with(Metric::Cpu, &cpu), &facts, 2_000, 77));
         assert_eq!(row(&text, "CPU"), "CPU                n/a  ·█·");
+    }
+
+    /// Every 100 ms for 2.5 s, with a GPU reading once per second.
+    fn with_gpu() -> Recorder {
+        let mut recorder = Recorder::new(7, 100, 100);
+        for number in 0..25 {
+            let mut sample = sample(number + 1, number * 100);
+            let mut set = |metric: Metric, reading| {
+                sample.readings.values[metric as usize] = reading;
+            };
+            match number {
+                1 => set(Metric::Gpu, Reading::Value(50)),
+                11 => set(Metric::Gpu, Reading::Value(100)),
+                21 => set(Metric::Gpu, FAILED),
+                _ => {}
+            }
+            if let 1 | 11 | 21 = number {
+                set(Metric::GpuMemory, Reading::Value(768 << 20));
+            }
+            recorder.sample(sample).unwrap();
+        }
+        recorder
+    }
+
+    #[test]
+    fn a_listed_program_has_two_more_rows() {
+        let recorder = with_gpu();
+        let mut facts = facts();
+        let mut report = build(&recorder, Some((StopReason::Duration, None)));
+        let before = summary(&report);
+        assert!(!before.contains("GPU"), "{before}");
+        assert!(!print(&panel(&recorder, &facts, 2_400, 77)).contains("GPU"));
+
+        facts.gpu.listed = true;
+        report.gpu = Some(facts.gpu.clone());
+        let after = summary(&report);
+        let rows = "  \
+GPU                75%       100%       100%  ·▅▅▅▅▅▅▅▅▅▅██████████····
+  GPU memory     768 MiB    768 MiB    768 MiB
+";
+        let (start, end) = before.split_once("\n\n  1 gap").unwrap();
+        assert_eq!(after, format!("{start}\n{rows}\n  1 gap{end}"));
+
+        let text = print(&panel(&recorder, &facts, 2_400, 77));
+        assert_eq!(row(&text, "GPU memory"), "GPU memory     768 MiB");
+        let expected = "GPU                n/a  ·▅▅▅▅▅▅▅▅▅▅██████████····";
+        assert_eq!(row(&text, "GPU  "), expected);
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_read_has_a_note() {
+        let mut report = build(&recorder_with_one_sample(), None);
+        let gpu = |listed, problem: Option<&str>| {
+            Some(Gpu {
+                used: Reading::Value(true),
+                listed,
+                problem: problem.map(String::from),
+                ..Gpu::default()
+            })
+        };
+        let note = String::from("GPU not readable");
+        for (listed, problem, expected) in [
+            (false, None, false),
+            (false, Some("why"), true),
+            (true, Some("why"), false),
+        ] {
+            report.gpu = gpu(listed, problem);
+            assert_eq!(notes(&report, &view()).contains(&note), expected);
+        }
+    }
+
+    #[test]
+    fn a_report_from_before_the_gpu_still_opens() {
+        let report = build(&recorder_with_one_sample(), None);
+        let mut json = serde_json::to_value(&report).unwrap();
+        json.as_object_mut().unwrap().remove("gpu").unwrap();
+        assert!(!json.to_string().contains("gpu"));
+        let opened = Report::parse(json.to_string().as_bytes()).unwrap();
+        assert!(opened.gpu.is_none());
+        assert_eq!(summary(&opened), summary(&report));
+        assert_eq!(serde_json::to_value(&opened).unwrap(), json);
+    }
+
+    fn recorder_with_one_sample() -> Recorder {
+        with(Metric::Rss, &[Reading::Value(1 << 20)])
     }
 
     #[test]
@@ -1641,6 +1820,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
                 let step = match metric {
                     Metric::Threads | Metric::Descriptors => seq * 3_000,
                     Metric::DescriptorLimit => 1024,
+                    Metric::Gpu => seq,
                     _ => seq * seq * 77_777,
                 };
                 sample.readings.values[metric as usize] = Reading::Value(step);
@@ -1649,7 +1829,9 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         }
         let mut facts = facts();
         facts.settings.label = Some("長い名前 ".repeat(30));
+        facts.gpu.listed = true;
         let mut report = build(&recorder, None);
+        report.gpu = Some(facts.gpu.clone());
         report.settings.label = facts.settings.label.clone();
         let mut charts = Vec::new();
         for columns in [40, 80, 200] {

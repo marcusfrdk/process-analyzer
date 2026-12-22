@@ -19,13 +19,16 @@ pub enum Reason {
     Unsupported,
     Failed,
     MainThreadExited,
+    /// Not missing: nothing was to be read. It is never counted or stored.
+    NotDue,
 }
 
-pub const REASONS: [Reason; 4] = [
+pub const REASONS: [Reason; 5] = [
     Reason::Denied,
     Reason::Unsupported,
     Reason::Failed,
     Reason::MainThreadExited,
+    Reason::NotDue,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,9 +80,11 @@ pub enum Metric {
     CancelledWriteBytes,
     HostAvailable,
     HostOomKills,
+    Gpu,
+    GpuMemory,
 }
 
-pub const METRICS: [Metric; 13] = [
+pub const METRICS: [Metric; 15] = [
     Metric::Cpu,
     Metric::ChildrenCpu,
     Metric::Rss,
@@ -93,6 +98,8 @@ pub const METRICS: [Metric; 13] = [
     Metric::CancelledWriteBytes,
     Metric::HostAvailable,
     Metric::HostOomKills,
+    Metric::Gpu,
+    Metric::GpuMemory,
 ];
 
 pub type Values = [Reading<u64>; METRICS.len()];
@@ -113,6 +120,8 @@ impl Metric {
             Metric::CancelledWriteBytes => "cancelled_write_bytes",
             Metric::HostAvailable => "available_bytes",
             Metric::HostOomKills => "oom_kills",
+            Metric::Gpu => "gpu_percent",
+            Metric::GpuMemory => "gpu_memory_bytes",
         }
     }
 
@@ -137,6 +146,7 @@ impl Metric {
             Metric::ReadBytes | Metric::WriteBytes | Metric::CancelledWriteBytes => "io",
             Metric::HostAvailable => "meminfo",
             Metric::HostOomKills => "vmstat",
+            Metric::Gpu | Metric::GpuMemory => "gpu",
         }
     }
 
@@ -154,6 +164,10 @@ impl Metric {
 
     pub fn is_host(self) -> bool {
         matches!(self, Metric::HostAvailable | Metric::HostOomKills)
+    }
+
+    pub fn is_gpu(self) -> bool {
+        matches!(self, Metric::Gpu | Metric::GpuMemory)
     }
 
     pub fn is_basic(self) -> bool {
@@ -554,6 +568,11 @@ impl Recorder {
         &self.tracks[metric as usize]
     }
 
+    pub fn was_due(&self, metric: Metric) -> bool {
+        let total = &self.track(metric).total;
+        !metric.is_gpu() || total.n > 0 || !total.missing().is_empty()
+    }
+
     pub fn sample(&mut self, sample: Sample) -> Result<bool, IdentityLost> {
         let Sample { t_ms, utc_ms, .. } = sample;
         let readings = sample.readings;
@@ -746,6 +765,9 @@ impl Recorder {
     }
 
     fn add_reading(&mut self, metric: Metric, reading: &Reading<u64>, t_ms: u64, slot: usize) {
+        if reading.reason() == Some(Reason::NotDue) {
+            return;
+        }
         let track = &mut self.tracks[metric as usize];
         let stat = &mut self.slots[slot].stats[metric as usize];
 
@@ -861,6 +883,9 @@ pub mod tests {
     }
 
     pub fn sample(seq: u64, t_ms: u64) -> Sample {
+        let mut values = [const { Value(0) }; METRICS.len()];
+        values[Metric::Gpu as usize] = Reading::missing(Reason::NotDue);
+        values[Metric::GpuMemory as usize] = Reading::missing(Reason::NotDue);
         Sample {
             seq,
             t_ms,
@@ -872,7 +897,7 @@ pub mod tests {
                 start_ticks: Value(7),
                 name: Value("target".into()),
                 exe: exe(1),
-                values: [const { Value(0) }; METRICS.len()],
+                values,
             },
         }
     }
@@ -1015,6 +1040,24 @@ pub mod tests {
             assert_eq!(stat.missing(), BTreeMap::from([(Reason::Failed, 1)]));
         }
         assert_eq!(r.recent[1].values[Metric::Rss as usize], FAILED);
+    }
+
+    #[test]
+    fn a_reading_that_was_not_due_is_neither_missing_nor_a_gap_end() {
+        let not_due = || Reading::missing(Reason::NotDue);
+        let readings = [(0, not_due()), (100, not_due())];
+        let recorder = record(Metric::Gpu, &readings);
+        assert!(!recorder.was_due(Metric::Gpu));
+        assert!(events(&recorder).is_empty());
+
+        let readings = [(0, Value(30)), (100, not_due()), (1000, FAILED)];
+        let mut recorder = record(Metric::Gpu, &readings);
+        let later = [(1100, not_due()), (2000, Value(50)), (2100, not_due())];
+        add(&mut recorder, Metric::Gpu, &later);
+        let track = recorder.track(Metric::Gpu);
+        assert_eq!((track.total.n, track.total.mean()), (2, Some(40.0)));
+        assert_eq!(track.total.missing(), [(Reason::Failed, 1)].into());
+        assert_eq!(track.gaps(2100), (1, 1000));
     }
 
     #[test]

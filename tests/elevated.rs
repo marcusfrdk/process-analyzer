@@ -53,14 +53,6 @@ fn without_sudo(home: &Home, args: &[&str]) -> Ended {
     ended(command.output().unwrap())
 }
 
-fn status(pid: u32, field: &str) -> Vec<String> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    let mut lines = status.lines();
-    let values = lines.find_map(|line| line.strip_prefix(field)?.strip_prefix(':'));
-    let values = values.expect(field).split_whitespace();
-    values.map(String::from).collect()
-}
-
 fn writer(home: &Home) -> (u32, u64) {
     let analyzer = &home.report()["analyzer"];
     let pid = analyzer["pid"].as_u64().unwrap() as u32;
@@ -116,6 +108,27 @@ fn the_writer_is_the_user_and_the_collector_is_root() {
         }
         fs::remove_dir_all(home.reports()).unwrap();
     }
+}
+
+#[test]
+#[ignore = "needs root"]
+fn the_gpu_reader_is_the_user() {
+    let (uid, _) = ids();
+    let home = Home::new("gpu-user");
+    let cards = Cards::new(&home);
+    let target = cards.user();
+    let recording = home.start_unchecked(target.id(), &FAST, |command| {
+        cards.behave("", target.id())(command);
+    });
+    home.await_report();
+    let (writer, _) = writer(&home);
+    let (reader, reader_start) = gpu_reader(writer);
+    check_gpu_reader(reader, &[recording.id(), writer], uid);
+    assert!(status(reader, "Groups").is_empty());
+    std::thread::sleep(Duration::from_millis(1300));
+    let ended = recording.stop().expect(0);
+    assert!(ended.out.contains("\n  GPU "), "{}", ended.out);
+    assert!(!is_running(reader, reader_start));
 }
 
 #[test]

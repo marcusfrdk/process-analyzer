@@ -808,6 +808,26 @@ fn a_checkpoint_follows_every_30_seconds() {
 }
 
 #[test]
+fn a_card_that_is_opened_later_is_noticed() {
+    let home = Home::new("later-card");
+    let cards = Cards::new(&home);
+    let card = home.0.join("nvidia0");
+    let script = format!("echo ready; read x; exec 5<'{}'; read x", card.display());
+    let mut target = Target::shell(&script);
+    let behave = cards.behave("", target.id());
+    let recording = home.start_unchecked(target.id(), &["--interval", "500ms"], behave);
+    home.await_report();
+    assert_eq!(home.report()["gpu"], json!({"used": false}));
+    target.go_on();
+    std::thread::sleep(Duration::from_secs(33));
+    recording.stop().expect(0);
+    let report = home.report();
+    assert_eq!(report["gpu"]["used"], true);
+    let first = &report["totals"]["gpu_percent"]["first"]["at_ms"];
+    assert!(first.as_u64().unwrap() > 30_000, "{first}");
+}
+
+#[test]
 fn a_failed_checkpoint_does_not_end_the_recording() {
     let home = Home::new("failed-checkpoint");
     let target = Target::idle();

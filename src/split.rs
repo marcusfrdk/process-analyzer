@@ -15,6 +15,7 @@ use rustix::thread::{CapabilitySet, CapabilitySets, set_capabilities, set_no_new
 use serde::{Deserialize, Serialize};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
+use crate::gpu;
 use crate::record::{
     Closing, Ending, FAILED, OK, Options, Signals, Start, Taken, USAGE, Writer, stopped_too_early,
 };
@@ -39,6 +40,7 @@ pub enum Role {
     Ordinary,
     Root(User),
     Copy(User),
+    GpuReader,
 }
 
 /// Lets a test use both processes without being root.
@@ -52,11 +54,21 @@ pub fn role(program: Option<&OsStr>) -> Result<Role, (u8, String)> {
     let user = User::from_sudo(|name| std::env::var(name).ok());
     if program.is_some_and(|program| program == COPY) {
         let user = user.ok_or((FAILED, "SUDO_UID and SUDO_GID are missing.".into()))?;
-        user.settle().map_err(|line| (FAILED, line))?;
+        let keeps_groups = is_rehearsal();
+        user.settle(keeps_groups).map_err(|line| (FAILED, line))?;
         return Ok(Role::Copy(user));
     }
     let real = rustix::process::getuid().is_root();
     let effective = rustix::process::geteuid().is_root();
+    if program.is_some_and(|program| program == gpu::READER) && !real {
+        let user = User {
+            uid: rustix::process::getuid().as_raw(),
+            gid: rustix::process::getgid().as_raw(),
+        };
+        // An ordinary user's groups can be what gives access to the card.
+        user.settle(true).map_err(|line| (FAILED, line))?;
+        return Ok(Role::GpuReader);
+    }
     match (real, effective, user) {
         (true, true, Some(user)) => Ok(Role::Root(user)),
         (false, false, Some(user)) if is_rehearsal() => Ok(Role::Root(user)),
@@ -106,7 +118,7 @@ impl User {
         self.copy().exec()
     }
 
-    fn settle(&self) -> Result<(), String> {
+    fn settle(&self, keeps_groups: bool) -> Result<(), String> {
         // Leaving root does not clear the inheritable set.
         let none = CapabilitySets {
             effective: CapabilitySet::empty(),
@@ -119,7 +131,7 @@ impl User {
         let status = std::fs::read_to_string("/proc/self/status")
             .map_err(|error| format!("cannot read /proc/self/status: {error}"))?;
         match self.wrong_field(&status) {
-            Some("Groups") if is_rehearsal() => Ok(()),
+            Some("Groups") if keeps_groups => Ok(()),
             Some(field) => Err(format!(
                 "privileges were not given up completely: {field} is wrong."
             )),
@@ -372,12 +384,12 @@ fn pause(deadline: Instant, signals: &Signals) -> Result<(), Broken> {
     Ok(())
 }
 
-fn pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+pub fn pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let (family, kind) = (AddressFamily::UNIX, SocketType::SEQPACKET);
     Ok(socketpair(family, kind, SocketFlags::CLOEXEC, None)?)
 }
 
-fn events(socket: &OwnedFd, wanted: PollFlags, wait: Option<Duration>) -> PollFlags {
+pub fn events(socket: &OwnedFd, wanted: PollFlags, wait: Option<Duration>) -> PollFlags {
     let mut fds = [PollFd::new(socket, wanted)];
     let wait = wait.and_then(|wait| Timespec::try_from(wait).ok());
     match poll(&mut fds, wait.as_ref()) {
@@ -403,6 +415,15 @@ fn extra_descriptor() -> Result<Option<u32>, String> {
     Ok(listed.into_iter().find(|fd| *fd > 2 && is_open(fd)))
 }
 
+/// A terminal sends them to every process of the recording, but only one
+/// decides when it ends.
+pub fn ignore_stop_signals() -> std::io::Result<()> {
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+        signal_hook::flag::register(signal, Arc::default())?;
+    }
+    Ok(())
+}
+
 pub fn write(options: Options) -> u8 {
     let refuse = |line: String| {
         say(&line);
@@ -413,10 +434,8 @@ pub fn write(options: Options) -> u8 {
         Ok(Some(fd)) => return refuse(format!("the report writer inherited descriptor {fd}.")),
         Err(error) => return refuse(error),
     }
-    for signal in [SIGINT, SIGTERM, SIGHUP] {
-        if let Err(error) = signal_hook::flag::register(signal, Arc::default()) {
-            return refuse(format!("cannot ignore signals: {error}"));
-        }
+    if let Err(error) = ignore_stop_signals() {
+        return refuse(format!("cannot ignore signals: {error}"));
     }
     match std::io::stdin().as_fd().try_clone_to_owned() {
         Ok(socket) => serve(&socket, options),
@@ -473,6 +492,7 @@ fn serve(socket: &OwnedFd, options: Options) -> u8 {
 mod tests {
     use super::*;
     use crate::linux::tests::Fake;
+    use crate::record::Check;
     use crate::record::tests::{no_signals, options, start};
     use crate::report::{Report, StopReason};
     use crate::timeline::Loss;
@@ -541,6 +561,13 @@ mod tests {
         assert_eq!(from(Some("1000"), None), None);
     }
 
+    fn check(target: &crate::linux::Target) -> Check {
+        Check {
+            children: target.children(),
+            card: target.has_card(),
+        }
+    }
+
     /// A first message, three samples and a closing message.
     fn script(fake: &mut Fake, target: &crate::linux::Target) -> Vec<Message> {
         let mut at: crate::record::Now = serde_json::from_value(serde_json::json!({
@@ -556,7 +583,7 @@ mod tests {
                 skipped: 0,
                 late: number - 1,
                 readings: target.sample().unwrap(),
-                children: (number == 1).then(|| target.children()),
+                check: (number == 1).then(|| check(target)),
                 collector: None,
             })));
             at = at.later(100);
@@ -571,7 +598,7 @@ mod tests {
             taken: 3,
             skipped: 1,
             dropped: 0,
-            children: Some(target.children()),
+            check: Some(check(target)),
             collector: None,
         })));
         messages
