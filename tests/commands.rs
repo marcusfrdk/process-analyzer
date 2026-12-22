@@ -250,9 +250,12 @@ fn a_target_that_cannot_be_observed_exits_with_3() {
         if pid == "2" && !name.is_ok_and(|name| name == "kthreadd\n") {
             continue; // There are no kernel threads in a container.
         }
-        let protected = ended(home.run(&[pid, "--duration", "1s"])).expect(3);
-        let line = format!("{pid} is protected. It needs sudo, which is not supported yet.\n");
-        assert_eq!((protected.err, protected.out), (line, String::new()));
+        if user().is_some() {
+            continue; // With sudo, nothing is refused.
+        }
+        let refused = ended(home.run(&[pid, "--duration", "1s"])).expect(3);
+        let line = format!("{pid} requires root. Use sudo.\n");
+        assert_eq!((refused.err, refused.out), (line, String::new()));
     }
 
     let (tell, told) = std::sync::mpsc::channel();
@@ -325,7 +328,8 @@ fn folders_and_files_are_private_despite_the_umask() {
     let hold = Hold::new(&home);
     hold.at(FINAL_SAVE)(&mut command);
     let script = format!(
-        "umask 000; exec {PROGRAM} {} --duration 100ms --interval 100ms",
+        "umask 000; exec {} {} --duration 100ms --interval 100ms",
+        home.program().display(),
         target.id()
     );
     let mut child = command
@@ -562,7 +566,8 @@ fn a_reader_that_goes_away_changes_nothing() {
     let mut command = Command::new("sh");
     home.prepare(&mut command);
     let script = format!(
-        "({PROGRAM} {} --duration 500ms --interval 100ms; echo $? >&3) 3>status 2>&1 | true",
+        "({} {} --duration 500ms --interval 100ms 3>&-; echo $? >&3) 3>status 2>&1 | true",
+        home.program().display(),
         target.id()
     );
     command

@@ -18,7 +18,7 @@ use serde_json::json;
 
 const USER: u32 = 1000;
 
-/// One of root's would be protected.
+/// One of root's would be refused.
 fn users(command: &mut Command) -> Target {
     Target::new(command.uid(USER).gid(USER).current_dir("/"))
 }
@@ -102,30 +102,6 @@ impl Drop for Place {
 
 #[test]
 #[ignore = "needs a private user namespace"]
-fn root_is_refused() {
-    let place = Place::new("root", "8m");
-    let target = Target::idle();
-    let pid = target.id().to_string();
-    let run = |args: &[&str]| ended(place.home.run(args));
-    for args in [
-        &[&pid, "--duration", "1s"][..],
-        &["report", "list"],
-        &["report", "last"],
-    ] {
-        let refused = run(args).expect(2);
-        assert!(
-            refused.err == "Running as root or with sudo is not supported yet.\n"
-                && refused.out.is_empty(),
-            "{refused:?}"
-        );
-    }
-    assert!(!place.home.0.join(".local").exists());
-    run(&["--help"]).expect(0);
-    run(&["--version"]).expect(0);
-}
-
-#[test]
-#[ignore = "needs a private user namespace"]
 fn hidden_processes_have_their_own_messages() {
     let place = Place::new("hidden", "8m");
     let target = Target::idle();
@@ -149,7 +125,7 @@ fn hidden_processes_have_their_own_messages() {
     for hidepid in [1, 2, 4] {
         let hidden = place.with_hidden_processes(hidepid, target.id()).expect(3);
         assert!(
-            hidden.err.contains(" is protected. It needs sudo"),
+            hidden.err.contains(" requires root. Use sudo."),
             "hidepid={hidepid}: {hidden:?}"
         );
         let hidden = place.with_hidden_processes(hidepid, thread).expect(3);

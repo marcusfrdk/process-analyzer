@@ -24,3 +24,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - run: sudo apt-get update && sudo apt-get install --yes strace
+      - name: Test with sudo
+        run: cargo test --locked --test commands --test elevated -- --include-ignored
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+      - name: Install as the README says
+        run: |
+          cargo build --release --locked
+          sudo install target/release/pa /usr/local/bin/
+          sudo pa 1 --duration 2s
+          pa report last
+          sudo rm /usr/local/bin/pa

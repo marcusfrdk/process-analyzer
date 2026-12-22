@@ -1,22 +1,26 @@
-use std::io::Write;
+use std::cell::Cell;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::time::{ClockId, clock_gettime};
+use serde::{Deserialize, Serialize};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::linux::{self, Exit, Gone, Liveness, NoExit, OpenError};
 use crate::report::{
-    self, Analyzer, End, Facts, Figure, Line, Report, Settings, Stop, StopReason, Target, Utc,
+    self, Analyzer, End, Facts, Figure, Line, Report, Settings, Stop, StopReason, Target, Use, Utc,
 };
+use crate::split::{self, Broken, Connection, User};
 use crate::store::{Failure, Store};
-use crate::timeline::{Readings, Recorder, Sample};
+use crate::timeline::{Reading, Readings, Reason, Recorder, Running, Sample};
 
 pub const OK: u8 = 0;
 pub const FAILED: u8 = 1;
@@ -36,6 +40,7 @@ pub struct Options {
     pub label: Option<String>,
     pub output: Option<PathBuf>,
     pub quiet: bool,
+    pub account: Option<u32>,
 }
 
 /// Pauses until a test opens and closes the named pipe.
@@ -51,23 +56,32 @@ fn hold(variable: &str) {
 #[cfg(not(debug_assertions))]
 fn hold(_: &str) {}
 
-struct Signals {
+pub struct Signals {
     seen: Arc<AtomicUsize>,
     wake: UnixStream,
+    interrupts: Option<(UnixStream, Cell<usize>)>,
 }
 
 impl Signals {
-    fn install() -> std::io::Result<Signals> {
+    fn install(has_writer: bool) -> std::io::Result<Signals> {
         use signal_hook::{flag, low_level::pipe};
         let (wake, sender) = UnixStream::pair()?;
         let seen = Arc::new(AtomicUsize::new(0));
 
-        // Actions run in this order for every signal. The first Ctrl+C finds
-        // the flag unset and sets it. The second one finds it set and exits
-        // inside the signal handler, even while this thread is busy saving.
-        let interrupted = Arc::new(AtomicBool::new(false));
-        flag::register_conditional_shutdown(SIGINT, FAILED.into(), interrupted.clone())?;
-        flag::register(SIGINT, interrupted)?;
+        let interrupts = if has_writer {
+            let (received, sender) = UnixStream::pair()?;
+            received.set_nonblocking(true)?;
+            pipe::register(SIGINT, sender)?;
+            Some((received, Cell::new(0)))
+        } else {
+            // Actions run in this order for every signal. The first Ctrl+C finds
+            // the flag unset and sets it. The second one finds it set and exits
+            // inside the signal handler, even while this thread is busy saving.
+            let interrupted = Arc::new(AtomicBool::new(false));
+            flag::register_conditional_shutdown(SIGINT, FAILED.into(), interrupted.clone())?;
+            flag::register(SIGINT, interrupted)?;
+            None
+        };
 
         // Under `nohup`, SIGHUP is already ignored and must stay so.
         let hangup = (!linux::is_ignored(SIGHUP)).then_some(SIGHUP);
@@ -75,10 +89,14 @@ impl Signals {
             flag::register_usize(signal, seen.clone(), signal as usize)?;
             pipe::register(signal, sender.try_clone()?)?;
         }
-        Ok(Signals { seen, wake })
+        Ok(Signals {
+            seen,
+            wake,
+            interrupts,
+        })
     }
 
-    fn stop(&self) -> Option<StopReason> {
+    pub fn stop(&self) -> Option<StopReason> {
         match self.seen.load(Ordering::SeqCst) as i32 {
             SIGINT => Some(StopReason::Interrupt),
             SIGTERM => Some(StopReason::Terminate),
@@ -86,10 +104,21 @@ impl Signals {
             _ => None,
         }
     }
+
+    pub fn forced(&self) -> bool {
+        let Some((received, count)) = &self.interrupts else {
+            return false;
+        };
+        let mut one_byte_each = [0; 16];
+        while let Ok(more @ 1..) = (&*received).read(&mut one_byte_each) {
+            count.set(count.get() + more);
+        }
+        count.get() >= 2
+    }
 }
 
-#[derive(Clone, Copy)]
-struct Now {
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Now {
     awake_ns: u64,
     boot_ns: u64,
     utc_ms: i64,
@@ -233,101 +262,363 @@ impl Panel {
     }
 }
 
-struct Session {
-    target: linux::Target,
-    facts: Facts,
-    recorder: Recorder,
-    schedule: Schedule,
-    store: Store,
-    panel: Panel,
-    start: Now,
-    seq: u64,
-    next_children_ms: u64,
-    failed_saves: u64,
-    last_good: Option<Utc>,
-    own_start_ticks: u64,
+#[derive(Serialize, Deserialize)]
+pub struct Start {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub control_group: Reading<String>,
+    pub system: linux::System,
 }
 
-pub fn run(options: Options) -> u8 {
+#[derive(Serialize, Deserialize)]
+pub struct Taken {
+    pub number: u64,
+    pub at: Now,
+    pub skipped: u64,
+    pub late: u64,
+    pub readings: Readings,
+    pub children: Option<Reading<Running>>,
+    pub collector: Option<Use>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Closing {
+    pub at: Now,
+    pub stop: Stop,
+    pub taken: u64,
+    pub skipped: u64,
+    pub dropped: u64,
+    pub children: Option<Reading<Running>>,
+    pub collector: Option<Use>,
+}
+
+fn because(reason: StopReason) -> Stop {
+    Stop {
+        reason,
+        exit: None,
+        detail: None,
+    }
+}
+
+pub enum Ending {
+    Stop(Stop),
+    NotBegun(u8, String),
+    Broken(Broken),
+}
+
+impl From<StopReason> for Ending {
+    fn from(reason: StopReason) -> Self {
+        Ending::Stop(because(reason))
+    }
+}
+
+pub fn stopped_too_early() -> Ending {
+    let line = "stopped before the recording began. There is no report.";
+    Ending::NotBegun(FAILED, line.into())
+}
+
+enum Output {
+    Here(Box<Writer>),
+    There(Connection),
+}
+
+struct Session<'a> {
+    target: linux::Target,
+    signals: &'a Signals,
+    output: Output,
+    duration_ms: u64,
+    schedule: Schedule,
+    start: Now,
+    taken: u64,
+    next_children_ms: u64,
+}
+
+pub fn run(options: Options, user: Option<User>) -> u8 {
     let fail = |status: u8, message: String| {
         report::say(&message);
         status
     };
-    let signals = match Signals::install() {
+    let signals = match Signals::install(user.is_some()) {
         Ok(signals) => signals,
         Err(error) => return fail(FAILED, format!("cannot handle signals: {error}")),
     };
     let target = match linux::Target::open(options.pid) {
         Ok(target) => target,
-        Err(error) => return fail(NOT_OBSERVED, error.message(options.pid)),
+        Err(error) => return fail(NOT_OBSERVED, error.message(options.pid, user.is_some())),
     };
-    let store = match &options.output {
-        Some(path) => Store::at(path),
-        None => Store::in_history(),
-    };
-    let store = match store {
-        Ok(store) => store,
+    let system = match linux::System::read() {
+        Ok(system) => system,
         Err(error) => return fail(FAILED, error),
     };
-    let own = linux::System::read().and_then(|system| Ok((system, linux::own_start_ticks()?)));
-    let (system, own_start_ticks) = match own {
-        Ok(own) => own,
-        Err(error) => return fail(FAILED, error),
+    let start = Start {
+        pid: target.pid,
+        start_ticks: target.start_ticks,
+        control_group: target.control_group(),
+        system,
+    };
+    let (interval_ms, duration_ms) = (options.interval_ms, options.duration_ms);
+    let output = match user {
+        None => match Writer::new(options, start, None) {
+            Ok(writer) => Output::Here(Box::new(writer)),
+            Err(line) => return fail(FAILED, line),
+        },
+        Some(user) => match Connection::open(&user, start, &signals) {
+            Ok(connection) => Output::There(connection),
+            Err(status) => return status,
+        },
     };
 
     hold("PROCESS_ANALYZER_HOLD_FIRST_SAMPLE");
-    let begun = Session::begin(options, target, store, system, own_start_ticks, &signals);
-    let mut session = match begun {
-        Ok(session) => session,
-        Err((status, line)) => return fail(status, line),
+    let mut session = Session::new(target, &signals, output, interval_ms, duration_ms);
+    let ending = match session.begin() {
+        Ok(()) => session.record(),
+        Err(ending) => ending,
     };
-    let stop = session.record(&signals);
-    session.finish(stop)
+    session.finish(ending)
 }
 
-impl Session {
-    fn begin(
-        options: Options,
+impl Session<'_> {
+    fn new(
         target: linux::Target,
-        mut store: Store,
-        system: linux::System,
-        own_start_ticks: u64,
         signals: &Signals,
-    ) -> Result<Session, (u8, String)> {
-        let pid = target.pid;
-        let not_observed = |why: &str| (NOT_OBSERVED, format!("{pid} {why}."));
-        let start = now();
-        let readings = target.sample();
+        output: Output,
+        interval_ms: u64,
+        duration_ms: Option<u64>,
+    ) -> Session<'_> {
+        Session {
+            target,
+            signals,
+            output,
+            duration_ms: duration_ms.unwrap_or(u64::MAX),
+            schedule: Schedule::new(interval_ms),
+            start: now(),
+            taken: 0,
+            next_children_ms: 0,
+        }
+    }
+
+    fn begin(&mut self) -> Result<(), Ending> {
+        let pid = self.target.pid;
+        let not_observed = |why: &str| Ending::NotBegun(NOT_OBSERVED, format!("{pid} {why}."));
+        self.start = now();
+        let readings = self.target.sample();
         // The recording begins when this sample is accepted, so this is the
         // last moment at which a stop request leaves no report.
-        if signals.stop().is_some() {
-            let line = "stopped before the recording began. There is no report.";
-            return Err((FAILED, line.into()));
+        if self.signals.stop().is_some() {
+            return Err(stopped_too_early());
         }
         let readings = readings.map_err(|gone| match gone {
             Gone::Exited => not_observed("exited before the first sample was complete"),
             Gone::Unknown => not_observed("could not be confirmed as the one that was opened"),
-            Gone::Protected => (NOT_OBSERVED, OpenError::Protected.message(pid)),
+            Gone::Refused => {
+                let with_sudo = matches!(self.output, Output::There(_));
+                let line = OpenError::Refused.message(pid, with_sudo);
+                Ending::NotBegun(NOT_OBSERVED, line)
+            }
         })?;
+        self.schedule.take(0);
+        self.hand_over(self.start, readings)
+            .map_err(|ending| match ending {
+                Ending::Stop(_) => not_observed("is no longer the one that was opened"),
+                other => other,
+            })
+    }
 
+    fn record(&mut self) -> Ending {
+        loop {
+            if let Err(ending) = self.step() {
+                return ending;
+            }
+        }
+    }
+
+    fn step(&mut self) -> Result<(), Ending> {
+        match self.target.liveness() {
+            Liveness::Alive => {}
+            Liveness::Exited => return Err(StopReason::TargetExited.into()),
+            Liveness::Unknown => return Err(StopReason::IdentityLost.into()),
+        }
+        if let Some(reason) = self.signals.stop() {
+            return Err(reason.into());
+        }
+        let at = now();
+        let t_ms = at.ms_since(&self.start);
+        let due_ms = self.schedule.due_ms();
+        if due_ms <= t_ms && due_ms <= self.duration_ms {
+            if self.schedule.take(t_ms)
+                && let Err(ending) = self.sample(at)
+            {
+                self.schedule.skipped += 1;
+                return Err(ending);
+            }
+            return Ok(());
+        }
+        if t_ms >= self.duration_ms {
+            return Err(StopReason::Duration.into());
+        }
+
+        let wake_ns = due_ms.min(self.duration_ms).saturating_mul(1_000_000);
+        let wake_ns = self.start.awake_ns.saturating_add(wake_ns);
+        let mut wait = Duration::from_nanos(wake_ns.saturating_sub(now().awake_ns));
+        let mut fds = vec![
+            PollFd::new(self.target.pidfd(), PollFlags::IN),
+            PollFd::new(&self.signals.wake, PollFlags::IN),
+        ];
+        match &mut self.output {
+            Output::Here(writer) => wait = wait.min(writer.show().unwrap_or(wait)),
+            Output::There(connection) => {
+                connection.expect_silence().map_err(Ending::Broken)?;
+                fds.push(PollFd::new(connection.socket(), PollFlags::IN));
+            }
+        }
+        match poll(&mut fds, Timespec::try_from(wait).ok().as_ref()) {
+            Ok(_) | Err(Errno::INTR) => Ok(()),
+            Err(error) => Err(Ending::Stop(Stop {
+                detail: Some(format!("cannot wait for the next sample: {error}")),
+                ..because(StopReason::AnalyzerError)
+            })),
+        }
+    }
+
+    fn sample(&mut self, at: Now) -> Result<(), Ending> {
+        let readings = self.target.sample().map_err(|gone| match gone {
+            Gone::Exited => StopReason::TargetExited,
+            Gone::Unknown => StopReason::IdentityLost,
+            Gone::Refused => StopReason::AccessLost,
+        })?;
+        self.hand_over(at, readings)
+    }
+
+    fn hand_over(&mut self, at: Now, readings: Readings) -> Result<(), Ending> {
+        if !readings.belong_to(self.target.start_ticks) {
+            return Err(StopReason::IdentityLost.into());
+        }
+        self.taken += 1;
+        let t_ms = at.ms_since(&self.start);
+        let mut children = None;
+        if t_ms >= self.next_children_ms {
+            self.next_children_ms = (t_ms / CHILDREN_MS + 1) * CHILDREN_MS;
+            children = self.children();
+        }
+        let mut taken = Taken {
+            number: self.taken,
+            at,
+            skipped: self.schedule.skipped,
+            late: self.schedule.late,
+            readings,
+            children,
+            collector: None,
+        };
+        match &mut self.output {
+            Output::Here(writer) => writer
+                .take(taken)
+                .map_err(|line| Ending::NotBegun(FAILED, line)),
+            Output::There(connection) => {
+                taken.collector = Some(own_use(0));
+                connection.take(taken).map_err(Ending::Broken)
+            }
+        }
+    }
+
+    fn children(&self) -> Option<Reading<Running>> {
+        let found = self.target.children();
+        // Once the target is gone, its children have other parents, and its
+        // PID may belong to another process.
+        (self.target.liveness() == Liveness::Alive).then_some(found)
+    }
+
+    fn finish(mut self, ending: Ending) -> u8 {
+        let deadline = Instant::now() + split::SHUTDOWN_LIMIT;
+        let at = now();
+        let mut stop = match (ending, self.output) {
+            (Ending::Stop(stop), output) => {
+                self.output = output;
+                stop
+            }
+            (Ending::NotBegun(status, line), output) => {
+                report::say(&line);
+                return match output {
+                    Output::Here(_) => status,
+                    Output::There(connection) => connection.cancel(status, deadline, self.signals),
+                };
+            }
+            (Ending::Broken(_), Output::Here(_)) => return FAILED,
+            (Ending::Broken(broken), Output::There(connection)) => return connection.abort(broken),
+        };
+        let at_ms = at.ms_since(&self.start);
+        self.schedule.finish(at_ms.min(self.duration_ms));
+        let children = match stop.reason {
+            StopReason::TargetExited => {
+                stop.exit = Some(wait_for_exit_cause(&self.target, self.signals));
+                None
+            }
+            StopReason::IdentityLost => None,
+            _ => self.children(),
+        };
+        let mut closing = Closing {
+            at,
+            stop,
+            taken: self.taken,
+            skipped: self.schedule.skipped,
+            dropped: 0,
+            children,
+            collector: None,
+        };
+        match self.output {
+            Output::Here(writer) => writer.finish(Some(closing)),
+            Output::There(connection) => {
+                closing.collector = Some(own_use(0));
+                connection.close(closing, deadline, self.signals)
+            }
+        }
+    }
+}
+
+fn own_use(report_bytes_written: u64) -> Use {
+    let cpu = clock_gettime(ClockId::ProcessCPUTime);
+    Use {
+        cpu_ms: Figure(cpu.tv_sec as f64 * 1e3 + cpu.tv_nsec as f64 / 1e6),
+        peak_memory_bytes: linux::own_peak_memory(),
+        report_bytes_written,
+    }
+}
+
+pub struct Writer {
+    facts: Facts,
+    recorder: Recorder,
+    store: Store,
+    panel: Panel,
+    start: Option<Now>,
+    failed_saves: u64,
+    last_good: Option<Utc>,
+    own_start_ticks: u64,
+    collector: Option<Use>,
+    connection: Option<OwnedFd>,
+}
+
+impl Writer {
+    pub fn new(
+        options: Options,
+        start: Start,
+        connection: Option<OwnedFd>,
+    ) -> Result<Writer, String> {
+        let store = match &options.output {
+            Some(path) => Store::at(path)?,
+            None => Store::in_history(options.account)?,
+        };
         let interval_ms = options.interval_ms;
-        let ticks_per_second = system.ticks_per_second;
-        let started_before_ms = (start.boot_ns / 1_000_000)
-            .saturating_sub(target.start_ticks * 1000 / ticks_per_second.max(1));
-        store.id = Utc(start.utc_ms).id(pid);
-        let mut schedule = Schedule::new(interval_ms);
-        schedule.take(0);
-        let mut session = Session {
-            recorder: Recorder::new(target.start_ticks, interval_ms, ticks_per_second),
+        let ticks_per_second = start.system.ticks_per_second;
+        Ok(Writer {
+            recorder: Recorder::new(start.start_ticks, interval_ms, ticks_per_second),
             facts: Facts {
                 target: Target {
-                    pid,
-                    start_ticks: target.start_ticks,
-                    boot_id: system.boot_id,
-                    started_utc: Utc(start.utc_ms - started_before_ms.cast_signed()),
-                    name: readings.name.clone(),
-                    exe: readings.exe.clone(),
-                    control_group: target.control_group(),
+                    pid: start.pid,
+                    start_ticks: start.start_ticks,
+                    boot_id: start.system.boot_id,
+                    started_utc: Utc(0),
+                    name: Reading::missing(Reason::Failed),
+                    exe: Reading::missing(Reason::Failed),
+                    control_group: start.control_group,
                 },
                 settings: Settings {
                     interval_ms,
@@ -335,156 +626,113 @@ impl Session {
                     label: options.label,
                 },
                 system: report::System {
-                    kernel: system.kernel,
-                    logical_cpus: system.logical_cpus,
+                    kernel: start.system.kernel,
+                    logical_cpus: start.system.logical_cpus,
                     ticks_per_second,
                     cpu_resolution_percent: report::cpu_resolution(ticks_per_second, interval_ms),
                 },
             },
-            target,
-            schedule,
             store,
             panel: Panel::new(options.quiet),
-            start,
-            seq: 0,
-            next_children_ms: 0,
+            start: None,
             failed_saves: 0,
             last_good: None,
-            own_start_ticks,
-        };
-        let accepted = session.accept(start, readings);
-        accepted.map_err(|_| not_observed("is no longer the one that was opened"))?;
-        session.check_children(start);
-
-        if let (_, Err(failure)) = session.save(None) {
-            let Failure::NotSynced(_) = failure else {
-                let why = session.explain(&failure);
-                let remedy = "Choose another place with --output FILE.";
-                return Err((
-                    FAILED,
-                    format!("no report could be created: {why} {remedy}"),
-                ));
-            };
-            session.warn_about_checkpoint(&failure);
-        }
-        Ok(session)
+            own_start_ticks: linux::own_start_ticks()?,
+            collector: None,
+            connection,
+        })
     }
 
-    fn accept(&mut self, at: Now, readings: Readings) -> Result<bool, StopReason> {
-        self.seq += 1;
+    fn begin(&mut self, start: Now, first: &Readings) {
+        let target = &mut self.facts.target;
+        let ticks_per_second = self.facts.system.ticks_per_second.max(1);
+        let running_ms = (start.boot_ns / 1_000_000)
+            .saturating_sub(target.start_ticks * 1000 / ticks_per_second);
+        target.started_utc = Utc(start.utc_ms - running_ms.cast_signed());
+        target.name = first.name.clone();
+        target.exe = first.exe.clone();
+        self.store.id = Utc(start.utc_ms).id(target.pid);
+        self.start = Some(start);
+    }
+
+    /// An error means that no report could be created.
+    pub fn take(&mut self, taken: Taken) -> Result<(), String> {
+        let is_first = self.start.is_none();
+        if is_first {
+            self.begin(taken.at, &taken.readings);
+        }
+        let start = self.start.unwrap_or(taken.at);
+        let (t_ms, utc_ms) = (taken.at.ms_since(&start), taken.at.utc_ms);
         let sample = Sample {
-            seq: self.seq,
-            t_ms: at.ms_since(&self.start),
-            utc_ms: at.utc_ms,
-            asleep_ms: at.asleep_ms_since(&self.start),
-            skipped: self.schedule.skipped,
-            late: self.schedule.late,
-            readings,
+            seq: taken.number,
+            t_ms,
+            utc_ms,
+            asleep_ms: taken.at.asleep_ms_since(&start),
+            skipped: taken.skipped,
+            late: taken.late,
+            readings: taken.readings,
         };
-        let accepted = self.recorder.sample(sample);
-        accepted.map_err(|_| StopReason::IdentityLost)
-    }
-
-    fn record(&mut self, signals: &Signals) -> Stop {
-        let because = |reason| Stop {
-            reason,
-            exit: None,
-            detail: None,
-        };
-        let duration_ms = self.facts.settings.duration_ms.unwrap_or(u64::MAX);
-        loop {
-            match self.target.liveness() {
-                Liveness::Alive => {}
-                Liveness::Exited => return because(StopReason::TargetExited),
-                Liveness::Unknown => return because(StopReason::IdentityLost),
-            }
-            if let Some(reason) = signals.stop() {
-                return because(reason);
-            }
-            let at = now();
-            let t_ms = at.ms_since(&self.start);
-            let due_ms = self.schedule.due_ms();
-            if due_ms <= t_ms && due_ms <= duration_ms {
-                if self.schedule.take(t_ms)
-                    && let Err(reason) = self.sample(at)
-                {
-                    self.schedule.skipped += 1;
-                    return because(reason);
-                }
-                continue;
-            }
-            if t_ms >= duration_ms {
-                return because(StopReason::Duration);
-            }
-
-            let mut wake_ms = due_ms.min(duration_ms);
-            if self.panel.on {
-                self.show(t_ms);
-                wake_ms = wake_ms.min((t_ms / 1000 + 1) * 1000);
-            }
-            let wake_ns = wake_ms.saturating_mul(1_000_000);
-            let wake_ns = self.start.awake_ns.saturating_add(wake_ns);
-            let wait = Duration::from_nanos(wake_ns.saturating_sub(now().awake_ns));
-            let wait = Timespec::try_from(wait).ok();
-            let mut fds = [
-                PollFd::new(self.target.pidfd(), PollFlags::IN),
-                PollFd::new(&signals.wake, PollFlags::IN),
-            ];
-            match poll(&mut fds, wait.as_ref()) {
-                Ok(_) | Err(Errno::INTR) => {}
-                Err(error) => {
-                    return Stop {
-                        detail: Some(format!("cannot wait for the next sample: {error}")),
-                        ..because(StopReason::AnalyzerError)
-                    };
-                }
-            }
+        let is_due = self
+            .recorder
+            .sample(sample)
+            .map_err(|_| "a sample belongs to another process.".to_string())?;
+        if let Some(found) = taken.children {
+            self.recorder.children(t_ms, utc_ms, found);
         }
-    }
-
-    fn sample(&mut self, at: Now) -> Result<(), StopReason> {
-        let readings = self.target.sample().map_err(|gone| match gone {
-            Gone::Exited => StopReason::TargetExited,
-            Gone::Unknown => StopReason::IdentityLost,
-            Gone::Protected => StopReason::Protected,
-        })?;
-        let checkpoint_is_due = self.accept(at, readings)?;
-        if self.recorder.last_ms >= self.next_children_ms {
-            self.check_children(at);
+        self.collector = taken.collector;
+        if !is_due {
+            return Ok(());
         }
-        if checkpoint_is_due && let (_, Err(failure)) = self.save(None) {
+        if let (_, Err(failure)) = self.save(None) {
+            if is_first && !matches!(failure, Failure::NotSynced(_)) {
+                let why = self.explain(&failure);
+                let remedy = "Choose another place with --output FILE.";
+                return Err(format!("no report could be created: {why} {remedy}"));
+            }
             self.warn_about_checkpoint(&failure);
         }
         Ok(())
     }
 
-    fn check_children(&mut self, at: Now) {
-        let t_ms = at.ms_since(&self.start);
-        self.next_children_ms = (t_ms / CHILDREN_MS + 1) * CHILDREN_MS;
-        let found = self.target.children();
-        // Once the target is gone, its children have other parents, and its
-        // PID may belong to another process.
-        if self.target.liveness() == Liveness::Alive {
-            self.recorder.children(t_ms, at.utc_ms, found);
+    /// Returns how long the panel stays right.
+    pub fn show(&mut self) -> Option<Duration> {
+        let start = self.start.filter(|_| self.panel.on)?;
+        let now_ms = now().ms_since(&start);
+        if self.is_heard() {
+            let (recorder, facts) = (&self.recorder, &self.facts);
+            self.panel
+                .draw(|columns| report::panel(recorder, facts, now_ms, columns));
         }
+        Some(Duration::from_millis(1000 - now_ms % 1000))
     }
 
-    fn show(&mut self, now_ms: u64) {
-        let (recorder, facts) = (&self.recorder, &self.facts);
-        self.panel
-            .draw(|columns| report::panel(recorder, facts, now_ms, columns));
+    fn is_heard(&self) -> bool {
+        self.connection.as_ref().is_none_or(split::is_open)
+    }
+
+    pub fn say(&mut self, message: &str) {
+        if self.is_heard() {
+            self.panel.say(message);
+        }
     }
 
     fn save(&mut self, end: Option<&End>) -> (Option<Report>, Result<(), Failure>) {
         let saved_utc_ms = now().utc_ms;
-        let cpu = clock_gettime(ClockId::ProcessCPUTime);
+        let writer = own_use(self.store.bytes_written);
+        let collector = self.collector.clone();
         let analyzer = Analyzer {
             pid: std::process::id(),
             start_ticks: self.own_start_ticks,
             boot_id: self.facts.target.boot_id.clone(),
-            cpu_ms: Figure(cpu.tv_sec as f64 * 1e3 + cpu.tv_nsec as f64 / 1e6),
-            peak_memory_bytes: linux::own_peak_memory(),
-            report_bytes_written: self.store.bytes_written,
+            total: match &collector {
+                Some(collector) => collector.plus(&writer),
+                None => writer.clone(),
+            },
+            peak_memory_is: collector
+                .is_some()
+                .then(|| "the sum of two separate peaks, which is an upper limit".into()),
+            writer: collector.is_some().then_some(writer),
+            collector,
             final_save_included: false,
         };
         let mut built = None;
@@ -535,55 +783,79 @@ impl Session {
     fn warn_about_checkpoint(&mut self, failure: &Failure) {
         if self.failed_saves == 1 {
             let why = self.explain(failure);
-            let message = format!("a checkpoint failed, and will be tried again: {why}");
-            self.panel.say(&message);
+            self.say(&format!(
+                "a checkpoint failed, and will be tried again: {why}"
+            ));
         }
     }
 
-    fn finish(mut self, mut stop: Stop) -> u8 {
-        let at = now();
-        let at_ms = at.ms_since(&self.start);
-        self.schedule
-            .finish(at_ms.min(self.facts.settings.duration_ms.unwrap_or(u64::MAX)));
-        self.recorder.skipped = self.schedule.skipped;
-        match stop.reason {
-            StopReason::TargetExited => stop.exit = Some(wait_for_exit_cause(&self.target)),
-            StopReason::IdentityLost => {}
-            _ => self.check_children(at),
-        }
-        let failed = stop.reason == StopReason::AnalyzerError;
-        if let Some(detail) = &stop.detail {
-            self.panel.say(detail);
-        }
-        let end = End {
-            at_ms,
-            utc_ms: at.utc_ms,
-            stop,
+    /// Without a closing message, the connection to the collector was lost.
+    pub fn finish(mut self, closing: Option<Closing>) -> u8 {
+        let Some(start) = self.start else {
+            return FAILED;
         };
+        self.recorder
+            .close(closing.as_ref().map(|closing| closing.taken));
+        let end = match closing {
+            Some(closing) => {
+                let at_ms = closing.at.ms_since(&start);
+                self.recorder.skipped = closing.skipped;
+                if let Some(found) = closing.children {
+                    self.recorder.children(at_ms, closing.at.utc_ms, found);
+                }
+                self.collector = closing.collector;
+                End {
+                    at_ms,
+                    utc_ms: closing.at.utc_ms,
+                    stop: closing.stop,
+                }
+            }
+            None => End {
+                at_ms: self.recorder.last_ms,
+                utc_ms: self.recorder.last_utc_ms,
+                stop: because(StopReason::ConnectionLost),
+            },
+        };
+        if let Some(detail) = &end.stop.detail {
+            self.say(detail);
+        }
 
         // Before saving, because a second Ctrl+C ends the tool right there.
-        self.panel.clear();
+        if self.is_heard() {
+            self.panel.clear();
+        }
         hold("PROCESS_ANALYZER_HOLD_FINAL_SAVE");
         let (report, saved) = self.save(Some(&end));
-        if let Some(report) = report {
-            report::print_summary(&report, false, saved.is_ok());
+        if self.is_heard() {
+            if let Some(report) = report {
+                report::print_summary(&report, false, saved.is_ok());
+            }
+            report::say(&match &saved {
+                Ok(()) => format!("saved {}", self.store.path().display()),
+                Err(failure) => format!("the report could not be saved: {}", self.explain(failure)),
+            });
         }
-        report::say(&match &saved {
-            Ok(()) => format!("saved {}", self.store.path().display()),
-            Err(failure) => format!("the report could not be saved: {}", self.explain(failure)),
-        });
-        if saved.is_ok() && !failed { OK } else { FAILED }
+        let is_ordinary = !matches!(
+            end.stop.reason,
+            StopReason::AnalyzerError | StopReason::ConnectionLost
+        );
+        if saved.is_ok() && is_ordinary {
+            OK
+        } else {
+            FAILED
+        }
     }
 }
 
 /// The kernel supplies the cause only after the parent has collected the target.
-fn wait_for_exit_cause(target: &linux::Target) -> Exit {
+fn wait_for_exit_cause(target: &linux::Target, signals: &Signals) -> Exit {
     let start = now();
     loop {
         if let Some(exit) = target.exit_cause() {
             return exit;
         }
-        if now().ms_since(&start) >= EXIT_CAUSE_WAIT.as_millis() as u64 {
+        let is_over = now().ms_since(&start) >= EXIT_CAUSE_WAIT.as_millis() as u64;
+        if is_over || signals.forced() {
             return Exit::Missing(NoExit::Timeout);
         }
         std::thread::sleep(EXIT_CAUSE_STEP);
@@ -591,7 +863,7 @@ fn wait_for_exit_cause(target: &linux::Target) -> Exit {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::linux::tests::Fake;
 
@@ -645,42 +917,89 @@ mod tests {
     fn an_exit_cause_that_cannot_come_is_not_waited_for() {
         let (_fake, target) = Fake::new("no-wait");
         let start = now();
-        let exit = wait_for_exit_cause(&target);
+        let exit = wait_for_exit_cause(&target, &no_signals());
         assert_eq!(exit, Exit::Missing(NoExit::Unsupported));
         assert!(now().ms_since(&start) < 1000);
     }
 
-    fn begin(fake: &Fake, target: linux::Target, name: &str) -> Result<Session, (u8, String)> {
-        let options = Options {
+    pub fn options(output: PathBuf) -> Options {
+        Options {
             pid: 42,
             duration_ms: None,
             interval_ms: 100,
             label: None,
-            output: None,
+            output: Some(output),
             quiet: true,
-        };
-        let store = Store::at(&fake.path.join(name)).unwrap();
-        let system = linux::System::read().unwrap();
-        Session::begin(options, target, store, system, 1, &no_signals())
+            account: None,
+        }
     }
 
-    fn no_signals() -> Signals {
+    pub fn start(target: &linux::Target) -> Start {
+        Start {
+            pid: target.pid,
+            start_ticks: target.start_ticks,
+            control_group: target.control_group(),
+            system: linux::System::read().unwrap(),
+        }
+    }
+
+    fn begin(
+        fake: &Fake,
+        target: linux::Target,
+        name: &str,
+    ) -> Result<Session<'static>, (u8, String)> {
+        let writer = Writer::new(options(fake.path.join(name)), start(&target), None);
+        let output = Output::Here(Box::new(writer.unwrap()));
+        let signals = Box::leak(Box::new(no_signals()));
+        let mut session = Session::new(target, signals, output, 100, None);
+        match session.begin() {
+            Ok(()) => Ok(session),
+            Err(Ending::NotBegun(status, line)) => Err((status, line)),
+            Err(_) => panic!("an unexpected ending"),
+        }
+    }
+
+    fn reason(ending: &Ending) -> StopReason {
+        match ending {
+            Ending::Stop(stop) => stop.reason,
+            _ => panic!("an unexpected ending"),
+        }
+    }
+
+    fn writer(session: Session) -> Writer {
+        match session.output {
+            Output::Here(writer) => *writer,
+            Output::There(_) => panic!("another process"),
+        }
+    }
+
+    impl Now {
+        pub fn later(self, ms: u64) -> Now {
+            Now {
+                awake_ns: self.awake_ns + ms * 1_000_000,
+                boot_ns: self.boot_ns + ms * 1_000_000,
+                utc_ms: self.utc_ms + ms.cast_signed(),
+            }
+        }
+    }
+
+    pub fn no_signals() -> Signals {
         // A lost connection would wake the loop, so both ends stay open.
         let pair = Box::leak(Box::new(UnixStream::pair().unwrap()));
         Signals {
             seen: Arc::default(),
             wake: pair.0.try_clone().unwrap(),
+            interrupts: None,
         }
     }
 
     #[test]
     fn a_lost_identity_ends_the_recording_and_saves_it() {
-        let signals = no_signals();
         let (fake, target) = Fake::new("identity");
         let mut session = begin(&fake, target, "report").unwrap();
         fake.write("42/stat", &linux::tests::STAT.replace(" 5000 ", " 6000 "));
-        let stop = session.record(&signals);
-        assert_eq!(stop.reason, StopReason::IdentityLost);
+        let stop = session.record();
+        assert_eq!(reason(&stop), StopReason::IdentityLost);
         assert_eq!(session.finish(stop), OK);
         let (report, _) = crate::store::open(&fake.path.join("report")).unwrap();
         assert_eq!((report.samples.taken, report.recent.len()), (1, 1));
@@ -690,7 +1009,7 @@ mod tests {
         let (fake, target) = Fake::new("handle");
         let mut session = begin(&fake, target, "report").unwrap();
         session.target.break_handle();
-        assert_eq!(session.record(&signals).reason, StopReason::IdentityLost);
+        assert_eq!(reason(&session.record()), StopReason::IdentityLost);
     }
 
     fn left(fake: &Fake) -> Vec<String> {
@@ -702,12 +1021,12 @@ mod tests {
     }
 
     #[test]
-    fn a_protected_process_is_refused_without_a_file() {
-        let (fake, target) = Fake::new("protected");
+    fn a_process_that_requires_root_is_refused_without_a_file() {
+        let (fake, target) = Fake::new("refused");
         fake.deny("io");
         let (status, line) = begin(&fake, target, "report").err().unwrap();
         assert_eq!(status, NOT_OBSERVED);
-        let expected = "42 is protected. It needs sudo, which is not supported yet.";
+        let expected = "42 requires root. Use sudo.";
         assert_eq!(line, expected);
         assert!(left(&fake).is_empty());
 
@@ -720,22 +1039,22 @@ mod tests {
     }
 
     #[test]
-    fn a_target_that_becomes_protected_ends_the_recording() {
-        let (fake, target) = Fake::new("becomes-protected");
+    fn lost_access_ends_the_recording() {
+        let (fake, target) = Fake::new("access-lost");
         let mut session = begin(&fake, target, "report").unwrap();
         let stop = std::thread::scope(|scope| {
             scope.spawn(|| {
                 std::thread::sleep(Duration::from_millis(250));
                 fake.deny("io");
             });
-            session.record(&no_signals())
+            session.record()
         });
-        assert_eq!(stop.reason, StopReason::Protected);
+        assert_eq!(reason(&stop), StopReason::AccessLost);
         assert_eq!(session.finish(stop), OK);
 
         let (report, text) = crate::store::open(&fake.path.join("report")).unwrap();
         assert_eq!(report.state, report::State::Complete);
-        assert_eq!(report.stop.unwrap().reason, StopReason::Protected);
+        assert_eq!(report.stop.unwrap().reason, StopReason::AccessLost);
         // The sample that found out counts as skipped.
         let samples = &report.samples;
         assert!(samples.taken >= 1 && samples.skipped >= 1);
@@ -748,10 +1067,10 @@ mod tests {
     #[test]
     fn a_failed_folder_sync_does_not_claim_the_old_version_remains() {
         let (fake, target) = Fake::new("sync");
-        let mut session = begin(&fake, target, "report").unwrap();
-        session.store.break_sync();
-        let (_, saved) = session.save(None);
-        let text = session.explain(&saved.unwrap_err());
+        let mut writer = writer(begin(&fake, target, "report").unwrap());
+        writer.store.break_sync();
+        let (_, saved) = writer.save(None);
+        let text = writer.explain(&saved.unwrap_err());
         assert!(text.contains("The new version is in place, but may not survive a power loss"));
         assert!(!text.contains("remains"));
     }

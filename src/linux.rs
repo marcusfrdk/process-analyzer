@@ -9,7 +9,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use serde::{Deserialize, Serialize};
 
-use crate::timeline::{Child, Exe, METRICS, Metric, Reading, Readings, Reason, Values};
+use crate::timeline::{Child, Exe, METRICS, Metric, Reading, Readings, Reason, Running, Values};
 
 /// From the kernel's `sched.h`.
 const PF_EXITING: u64 = 0x4;
@@ -127,13 +127,13 @@ pub enum Liveness {
 pub enum Gone {
     Exited,
     Unknown,
-    Protected,
+    Refused,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum OpenError {
     Absent,
-    Protected,
+    Refused,
     Exited,
     Thread { owner: Option<u32> },
     Inconclusive,
@@ -141,12 +141,11 @@ pub enum OpenError {
 }
 
 impl OpenError {
-    pub fn message(&self, pid: u32) -> String {
+    pub fn message(&self, pid: u32, with_sudo: bool) -> String {
         match self {
             OpenError::Absent => format!("There is no process {pid}."),
-            OpenError::Protected => {
-                format!("{pid} is protected. It needs sudo, which is not supported yet.")
-            }
+            OpenError::Refused if with_sudo => format!("{pid} cannot be read, even with sudo."),
+            OpenError::Refused => format!("{pid} requires root. Use sudo."),
             OpenError::Exited => format!("{pid} has already exited."),
             OpenError::Thread { owner: Some(owner) } => {
                 format!("{pid} is a thread. Use {owner}.")
@@ -170,7 +169,7 @@ fn classify(
     match pidfd {
         Ok(Liveness::Exited) => Some(OpenError::Exited),
         Ok(Liveness::Alive) if folder.is_ok() => None,
-        Ok(Liveness::Alive) if is_hidden => Some(OpenError::Protected),
+        Ok(Liveness::Alive) if is_hidden => Some(OpenError::Refused),
         Ok(_) => Some(OpenError::Inconclusive),
         Err(Errno::SRCH) => Some(OpenError::Absent),
         Err(Errno::NOSYS) => Some(OpenError::System(
@@ -322,7 +321,7 @@ impl Target {
             _ => return Err(OpenError::Inconclusive),
         };
         match target.sample() {
-            Err(Gone::Protected) => Err(OpenError::Protected),
+            Err(Gone::Refused) => Err(OpenError::Refused),
             _ => Ok(target),
         }
     }
@@ -339,7 +338,7 @@ impl Target {
     pub fn sample(&self) -> Result<Readings, Gone> {
         let readings = self.read_all();
         match self.liveness() {
-            Liveness::Alive => readings.ok_or(Gone::Protected),
+            Liveness::Alive => readings.ok_or(Gone::Refused),
             Liveness::Exited => Err(Gone::Exited),
             Liveness::Unknown => Err(Gone::Unknown),
         }
@@ -492,7 +491,7 @@ impl Target {
         }
     }
 
-    pub fn children(&self) -> Reading<Vec<Child>> {
+    pub fn children(&self) -> Reading<Running> {
         let entries = match Dir::read_from(&self.root) {
             Ok(entries) => entries,
             Err(error) => return Reading::missing(side_reason(error)),
@@ -515,7 +514,7 @@ impl Target {
             }
         }
         children.sort_by_key(|child| child.pid);
-        Reading::Value(children)
+        Reading::Value(children.into_iter().collect())
     }
 
     pub fn exit_cause(&self) -> Option<Exit> {
@@ -543,6 +542,7 @@ fn liveness(pidfd: &OwnedFd) -> Liveness {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct System {
     pub boot_id: String,
     pub kernel: String,
@@ -763,15 +763,15 @@ pub mod tests {
     }
 
     #[test]
-    fn one_refused_basic_reading_means_protected() {
+    fn one_refused_basic_reading_is_a_refusal() {
         for file in ["stat", "status", "io", "fd"] {
-            let (fake, target) = Fake::new(&format!("protected-{file}"));
+            let (fake, target) = Fake::new(&format!("refused-{file}"));
             assert!(target.sample().is_ok());
             fake.deny(file);
-            assert_eq!(target.sample().unwrap_err(), Gone::Protected, "{file}");
+            assert_eq!(target.sample().unwrap_err(), Gone::Refused, "{file}");
         }
 
-        let (fake, target) = Fake::new("protected-exe");
+        let (fake, target) = Fake::new("refused-exe");
         let closed = fake.path.join("42/closed");
         fs::create_dir(&closed).unwrap();
         fs::write(closed.join("program"), "").unwrap();
@@ -779,7 +779,7 @@ pub mod tests {
         symlink(closed.join("program"), fake.path.join("42/exe")).unwrap();
         assert!(target.sample().is_ok());
         fake.deny("closed");
-        assert_eq!(target.sample().unwrap_err(), Gone::Protected);
+        assert_eq!(target.sample().unwrap_err(), Gone::Refused);
         fake.allow("closed");
 
         fake.deny("limits");
@@ -871,8 +871,8 @@ pub mod tests {
         let cases = [
             (Ok(()), alive, Some(42), None),
             (Err(Errno::NOENT), Err(Errno::SRCH), None, Some(Absent)),
-            (Err(Errno::NOENT), alive, None, Some(Protected)),
-            (Err(Errno::PERM), alive, None, Some(Protected)),
+            (Err(Errno::NOENT), alive, None, Some(Refused)),
+            (Err(Errno::PERM), alive, None, Some(Refused)),
             (Ok(()), Ok(Liveness::Exited), Some(42), Some(Exited)),
             (Err(Errno::NOENT), Ok(Liveness::Exited), None, Some(Exited)),
             (Ok(()), Err(Errno::NOENT), Some(7), thread(Some(7))),
@@ -893,8 +893,13 @@ pub mod tests {
             assert_eq!(answer, expected, "{folder:?} {pidfd:?} {owner:?}");
         }
         assert_eq!(
-            Inconclusive.message(42),
+            Inconclusive.message(42, false),
             "42 does not exist or is not accessible."
+        );
+        assert_eq!(Refused.message(42, false), "42 requires root. Use sudo.");
+        assert_eq!(
+            Refused.message(42, true),
+            "42 cannot be read, even with sudo."
         );
     }
 
@@ -1016,9 +1021,9 @@ pub mod tests {
     }
 
     /// The kernel refuses some files of a process that is about to end, while
-    /// it still counts as alive. That must not look like protection.
+    /// it still counts as alive. That must not look like a refusal.
     #[test]
-    fn a_process_that_ends_is_never_taken_for_protected() {
+    fn a_process_that_ends_is_never_taken_for_refused() {
         use std::io::Read;
         use std::process::{Command, Stdio};
         let ends = "print(flush=True); time.sleep(0.005)";
@@ -1057,8 +1062,8 @@ pub mod tests {
     }
 
     #[test]
-    fn init_is_protected() {
-        assert_eq!(Target::open(1).unwrap_err(), OpenError::Protected);
+    fn init_requires_root() {
+        assert_eq!(Target::open(1).unwrap_err(), OpenError::Refused);
     }
 
     #[test]
@@ -1074,7 +1079,7 @@ pub mod tests {
             let owner = std::process::id();
             assert_eq!(error, OpenError::Thread { owner: Some(owner) });
             assert_eq!(
-                error.message(thread),
+                error.message(thread, false),
                 format!("{thread} is a thread. Use {owner}.")
             );
         });
@@ -1096,8 +1101,8 @@ pub mod tests {
         let target = Target::open(parent.id()).unwrap();
         let children = target.children();
         let children = children.value().unwrap();
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].pid, pid);
+        assert_eq!((children.count, children.names.len()), (1, 1));
+        assert_eq!(children.names[0].pid, pid);
 
         rustix::process::kill_process(
             Pid::from_raw(pid as i32).unwrap(),

@@ -2,6 +2,8 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::unix::fs::{PermissionsExt, chown};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -12,8 +14,12 @@ use serde_json::Value;
 
 pub const PROGRAM: &str = env!("CARGO_BIN_EXE_pa");
 
-pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
+pub fn wait_for<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
+    wait_within(Duration::from_secs(20), what, check)
+}
+
+fn wait_within<T>(limit: Duration, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + limit;
     loop {
         if let Some(found) = check() {
             return found;
@@ -27,15 +33,63 @@ pub fn signal(process: &Child, signal: Signal) {
     rustix::process::kill_process(Pid::from_child(process), signal).unwrap();
 }
 
+/// Under sudo, the user who called it.
+pub fn user() -> Option<(u32, u32)> {
+    let id = |name| std::env::var(name).ok()?.parse().ok();
+    let user = id("SUDO_UID").zip(id("SUDO_GID"));
+    let is_root = rustix::process::getuid().is_root();
+    is_root.then(|| user.expect("SUDO_UID and SUDO_GID, as set by sudo"))
+}
+
+pub fn give_to_user(path: &Path) {
+    if let Some((uid, gid)) = user() {
+        chown(path, Some(uid), Some(gid)).unwrap();
+    }
+}
+
 pub struct Home(pub PathBuf);
 
 impl Home {
     pub fn new(name: &str) -> Home {
-        let path =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+        let name = format!("pa-{name}-{}", std::process::id());
+        let path = match user() {
+            Some(_) => std::env::temp_dir().join(name),
+            None => Path::new(env!("CARGO_TARGET_TMPDIR")).join(name),
+        };
         let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        give_to_user(&path);
         Home(path)
+    }
+
+    /// Under sudo, the home comes from /etc/passwd. A private mount replaces it
+    /// for this one process, so that the real home stays untouched.
+    pub fn program(&self) -> PathBuf {
+        let Some((uid, gid)) = user() else {
+            return PROGRAM.into();
+        };
+        let folder = self.0.with_extension("program");
+        let script = folder.join("pa");
+        if !script.exists() {
+            fs::create_dir(&folder).unwrap();
+            let accounts = self.accounts();
+            let account = format!("user:x:{uid}:{gid}::{}:/bin/sh\n", self.0.display());
+            fs::write(&accounts, account).unwrap();
+            let text = format!(
+                "#!/bin/sh\nexec unshare --mount sh -c \
+                 'mount --bind \"$0\" /etc/passwd && exec \"$@\"' '{}' '{PROGRAM}' \"$@\"\n",
+                accounts.display()
+            );
+            let unnamed = folder.join("unnamed");
+            fs::write(&unnamed, text).unwrap();
+            fs::set_permissions(&unnamed, fs::Permissions::from_mode(0o755)).unwrap();
+            copy_program(&unnamed, &script);
+        }
+        script
+    }
+
+    pub fn accounts(&self) -> PathBuf {
+        self.0.with_extension("program").join("passwd")
     }
 
     pub fn reports(&self) -> PathBuf {
@@ -66,7 +120,7 @@ impl Home {
     }
 
     pub fn command(&self) -> Command {
-        let mut command = Command::new(PROGRAM);
+        let mut command = Command::new(self.program());
         self.prepare(&mut command);
         command
     }
@@ -119,7 +173,22 @@ impl Drop for Home {
             .arg(&self.0)
             .status();
         let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(self.0.with_extension("program"));
     }
+}
+
+/// Uses both processes, as under sudo, but without being root.
+pub fn rehearse(command: &mut Command) {
+    command
+        .env("PROCESS_ANALYZER_TEST_SPLIT", "1")
+        .env("SUDO_UID", rustix::process::getuid().as_raw().to_string())
+        .env("SUDO_GID", rustix::process::getgid().as_raw().to_string())
+        .process_group(0);
+}
+
+pub fn is_running(pid: u32, start_ticks: u64) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
+    stat.is_ok_and(|stat| !stat.contains(") Z ")) && self::start_ticks(pid) == start_ticks
 }
 
 pub fn read_json(path: &Path) -> Value {
@@ -141,10 +210,15 @@ impl Recording {
         signal(self.child(), which);
     }
 
-    pub fn end(mut self) -> Ended {
+    pub fn end(self) -> Ended {
+        self.end_within(Duration::from_secs(20))
+    }
+
+    pub fn end_within(mut self, limit: Duration) -> Ended {
         let child = self.0.as_mut().unwrap();
         // Little enough output to fit into the pipes.
-        let status = wait_for("the end of the recording", || child.try_wait().unwrap());
+        let what = "the end of the recording";
+        let status = wait_within(limit, what, || child.try_wait().unwrap());
         let read = |pipe: Option<&mut dyn Read>| {
             let mut text = String::new();
             if let Some(pipe) = pipe {
@@ -261,6 +335,7 @@ impl Hold {
     pub fn new(home: &Home) -> Hold {
         let path = home.0.join("hold");
         rustix::fs::mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        give_to_user(&path);
         Hold(path)
     }
 
@@ -292,6 +367,27 @@ pub fn copy_program(from: &Path, to: &Path) {
             .unwrap()
             .success()
     );
+}
+
+pub fn terminal() -> (File, String) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let window = openpt(flags).unwrap();
+    grantpt(&window).unwrap();
+    unlockpt(&window).unwrap();
+    let path = ptsname(&window, Vec::new()).unwrap().into_string().unwrap();
+    (window.into(), path)
+}
+
+pub fn open_terminal(path: &str) -> File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = rustix::fs::OFlags::NOCTTY.bits().cast_signed();
+    File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(flags)
+        .open(path)
+        .unwrap()
 }
 
 pub fn start_ticks(pid: u32) -> u64 {

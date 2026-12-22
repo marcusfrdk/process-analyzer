@@ -180,12 +180,19 @@ pub struct Exe {
     pub inode: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Readings {
     pub start_ticks: Reading<u64>,
     pub name: Reading<String>,
     pub exe: Reading<Exe>,
     pub values: Values,
+}
+
+impl Readings {
+    pub fn belong_to(&self, start_ticks: u64) -> bool {
+        let found = self.start_ticks.value();
+        found.is_none_or(|found| *found == start_ticks)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -443,6 +450,33 @@ pub struct Child {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Running {
+    pub count: u64,
+    pub names: Vec<Child>,
+}
+
+impl FromIterator<Child> for Running {
+    fn from_iter<I: IntoIterator<Item = Child>>(children: I) -> Self {
+        let mut running = Running::default();
+        for child in children {
+            running.count += 1;
+            if running.names.len() < CHILD_NAMES {
+                running.names.push(child);
+            }
+        }
+        running
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Loss {
+    Unknown,
+    #[serde(untagged)]
+    Count(u64),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Children {
     pub count: Stat,
@@ -471,7 +505,9 @@ pub struct Recorder {
     pub name_stat: Stat,
     pub exe_stat: Stat,
     pub taken: u64,
+    last_seq: u64,
     pub dropped: u64,
+    pub dropped_at_end: Option<Loss>,
     pub skipped: u64,
     pub late: u64,
     pub asleep_ms: u64,
@@ -501,7 +537,9 @@ impl Recorder {
             name_stat: Stat::default(),
             exe_stat: Stat::default(),
             taken: 0,
+            last_seq: 0,
             dropped: 0,
+            dropped_at_end: None,
             skipped: 0,
             late: 0,
             asleep_ms: 0,
@@ -519,11 +557,7 @@ impl Recorder {
     pub fn sample(&mut self, sample: Sample) -> Result<bool, IdentityLost> {
         let Sample { t_ms, utc_ms, .. } = sample;
         let readings = sample.readings;
-        if readings
-            .start_ticks
-            .value()
-            .is_some_and(|ticks| *ticks != self.start_ticks)
-        {
+        if !readings.belong_to(self.start_ticks) {
             return Err(IdentityLost);
         }
 
@@ -531,6 +565,7 @@ impl Recorder {
             self.start_utc_ms = utc_ms;
         }
         self.taken += 1;
+        self.last_seq = sample.seq;
         self.dropped = sample.seq.saturating_sub(self.taken);
         self.skipped = sample.skipped;
         self.late = sample.late;
@@ -570,13 +605,23 @@ impl Recorder {
         Ok(due)
     }
 
-    pub fn children(&mut self, t_ms: u64, utc_ms: i64, found: Reading<Vec<Child>>) {
+    pub fn close(&mut self, taken: Option<u64>) {
+        self.dropped_at_end = match taken {
+            Some(taken) => {
+                self.dropped = taken.saturating_sub(self.taken);
+                let at_end = Loss::Count(taken.saturating_sub(self.last_seq));
+                (self.dropped > 0).then_some(at_end)
+            }
+            None => Some(Loss::Unknown),
+        };
+    }
+
+    pub fn children(&mut self, t_ms: u64, utc_ms: i64, found: Reading<Running>) {
         self.children.last_check = Some((t_ms, utc_ms));
         match found {
-            Reading::Value(mut found) => {
-                self.children.count.add(found.len() as f64, t_ms, 1.0);
-                found.truncate(CHILD_NAMES);
-                self.children.names = found;
+            Reading::Value(found) => {
+                self.children.count.add(found.count as f64, t_ms, 1.0);
+                self.children.names = found.names;
             }
             Reading::Missing { missing } => {
                 self.children.count.miss(missing);
@@ -981,6 +1026,24 @@ pub mod tests {
         assert_eq!(r.sample(other), Err(IdentityLost));
         assert_eq!((r.taken, r.recent.len(), r.last_ms), (2, 2, 1000));
         assert_eq!(r.track(Metric::Rss).total.max.unwrap().value, 1.0);
+    }
+
+    #[test]
+    fn f6_samples_lost_at_the_end_are_counted_too() {
+        let mut r = recorder();
+        for seq in [1, 2, 3, 6, 7] {
+            assert!(r.sample(sample(seq, seq * 1000)).is_ok());
+        }
+        assert_eq!((r.taken, r.dropped, r.dropped_at_end), (5, 2, None));
+        r.close(Some(9));
+        assert_eq!((r.dropped, r.dropped_at_end), (4, Some(Loss::Count(2))));
+        r.close(None);
+        assert_eq!(r.dropped_at_end, Some(Loss::Unknown));
+
+        let mut r = recorder();
+        assert!(r.sample(sample(1, 0)).is_ok());
+        r.close(Some(1));
+        assert_eq!((r.dropped, r.dropped_at_end), (0, None));
     }
 
     #[test]

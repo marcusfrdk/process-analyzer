@@ -1,0 +1,669 @@
+use std::ffi::OsStr;
+use std::io::Error;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use rustix::net::{
+    AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, recv, send, socketpair,
+};
+use rustix::thread::{CapabilitySet, CapabilitySets, set_capabilities, set_no_new_privs};
+use serde::{Deserialize, Serialize};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+
+use crate::record::{
+    Closing, Ending, FAILED, OK, Options, Signals, Start, Taken, USAGE, Writer, stopped_too_early,
+};
+use crate::report::say;
+
+pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(30);
+const READY_LIMIT: Duration = Duration::from_secs(10);
+const KILL_LIMIT: Duration = Duration::from_secs(1);
+const STEP: Duration = Duration::from_millis(10);
+
+const COPY: &str = "pa-as-user";
+const READY: &[u8] = b"ready";
+const LARGEST_MESSAGE: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct User {
+    uid: u32,
+    gid: u32,
+}
+
+pub enum Role {
+    Ordinary,
+    Root(User),
+    Copy(User),
+}
+
+/// Lets a test use both processes without being root.
+fn is_rehearsal() -> bool {
+    cfg!(debug_assertions)
+        && !rustix::process::getuid().is_root()
+        && std::env::var_os("PROCESS_ANALYZER_TEST_SPLIT").is_some()
+}
+
+pub fn role(program: Option<&OsStr>) -> Result<Role, (u8, String)> {
+    let user = User::from_sudo(|name| std::env::var(name).ok());
+    if program.is_some_and(|program| program == COPY) {
+        let user = user.ok_or((FAILED, "SUDO_UID and SUDO_GID are missing.".into()))?;
+        user.settle().map_err(|line| (FAILED, line))?;
+        return Ok(Role::Copy(user));
+    }
+    let real = rustix::process::getuid().is_root();
+    let effective = rustix::process::geteuid().is_root();
+    match (real, effective, user) {
+        (true, true, Some(user)) => Ok(Role::Root(user)),
+        (false, false, Some(user)) if is_rehearsal() => Ok(Role::Root(user)),
+        (false, false, _) => Ok(Role::Ordinary),
+        _ => Err((USAGE, "root must use sudo from an ordinary account.".into())),
+    }
+}
+
+impl User {
+    fn from_sudo(variable: impl Fn(&str) -> Option<String>) -> Option<User> {
+        let id = |name| {
+            let text = variable(name)?;
+            let is_number = text.bytes().all(|byte| byte.is_ascii_digit());
+            let id = text.parse().ok().filter(|_| is_number)?;
+            (1..u32::MAX).contains(&id).then_some(id)
+        };
+        Some(User {
+            uid: id("SUDO_UID")?,
+            gid: id("SUDO_GID")?,
+        })
+    }
+
+    /// A test must not find the real home of whoever runs it.
+    pub fn account(&self) -> Option<u32> {
+        (!is_rehearsal()).then_some(self.uid)
+    }
+
+    /// The same program with the same arguments. The standard library also
+    /// clears the supplementary groups.
+    fn copy(&self) -> Command {
+        let mut program = "/proc/self/exe".into();
+        if cfg!(debug_assertions)
+            && let Some(fake) = std::env::var_os("PROCESS_ANALYZER_TEST_WRITER")
+        {
+            program = fake;
+        }
+        let mut command = Command::new(program);
+        command.arg0(COPY).args(std::env::args_os().skip(1));
+        if !is_rehearsal() {
+            command.uid(self.uid).gid(self.gid);
+        }
+        command
+    }
+
+    /// Continues as this user. Returns only if that fails.
+    pub fn take_over(&self) -> Error {
+        self.copy().exec()
+    }
+
+    fn settle(&self) -> Result<(), String> {
+        // Leaving root does not clear the inheritable set.
+        let none = CapabilitySets {
+            effective: CapabilitySet::empty(),
+            permitted: CapabilitySet::empty(),
+            inheritable: CapabilitySet::empty(),
+        };
+        set_capabilities(None, none)
+            .and_then(|()| set_no_new_privs(true))
+            .map_err(|error| format!("cannot give up privileges: {error}"))?;
+        let status = std::fs::read_to_string("/proc/self/status")
+            .map_err(|error| format!("cannot read /proc/self/status: {error}"))?;
+        match self.wrong_field(&status) {
+            Some("Groups") if is_rehearsal() => Ok(()),
+            Some(field) => Err(format!(
+                "privileges were not given up completely: {field} is wrong."
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn wrong_field(&self, status: &str) -> Option<&'static str> {
+        let (uid, gid) = (self.uid.to_string(), self.gid.to_string());
+        let no_capability = ["0000000000000000"];
+        let expected: [(&str, &[&str]); 8] = [
+            ("Uid", &[uid.as_str(); 4]),
+            ("Gid", &[gid.as_str(); 4]),
+            ("CapInh", &no_capability),
+            ("CapPrm", &no_capability),
+            ("CapEff", &no_capability),
+            ("CapAmb", &no_capability),
+            ("NoNewPrivs", &["1"]),
+            ("Groups", &[]),
+        ];
+        let is_right = |(name, values): &(&str, &[&str])| {
+            let mut lines = status.lines();
+            let found = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+            found.is_some_and(|found| found.split_whitespace().eq(values.iter().copied()))
+        };
+        let mut fields = expected.iter();
+        fields.find(|field| !is_right(field)).map(|(name, _)| *name)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum Message {
+    Start(Box<Start>),
+    Sample(Box<Taken>),
+    End(Box<Closing>),
+    Cancel(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Broken {
+    Forced,
+    Late,
+    Gone,
+    Misbehaved,
+}
+
+pub struct Connection {
+    writer: Child,
+    socket: OwnedFd,
+    dropped: u64,
+    has_begun: bool,
+}
+
+impl Connection {
+    /// An error is the exit status. What went wrong has been said.
+    pub fn open(user: &User, start: Start, signals: &Signals) -> Result<Connection, u8> {
+        let started = pair().and_then(|(ours, theirs)| {
+            let writer = user.copy().stdin(theirs).spawn()?;
+            Ok((ours, writer))
+        });
+        let (socket, writer) = started.map_err(|error| {
+            say(&format!("cannot start the report writer: {error}"));
+            FAILED
+        })?;
+        let connection = Connection {
+            writer,
+            socket,
+            dropped: 0,
+            has_begun: false,
+        };
+        let deadline = Instant::now() + READY_LIMIT;
+        let start = Message::Start(Box::new(start));
+        let ready = connection
+            .deliver(&start, deadline, signals)
+            .map_err(Ending::Broken)
+            .and_then(|()| connection.wait_until_ready(deadline, signals));
+        match ready {
+            Ok(()) => Ok(connection),
+            Err(Ending::NotBegun(status, line)) => {
+                say(&line);
+                Err(connection.cancel(status, Instant::now() + SHUTDOWN_LIMIT, signals))
+            }
+            Err(Ending::Broken(broken)) => Err(connection.abort(broken)),
+            Err(Ending::Stop(_)) => Err(FAILED),
+        }
+    }
+
+    fn wait_until_ready(&self, deadline: Instant, signals: &Signals) -> Result<(), Ending> {
+        loop {
+            if signals.stop().is_some() {
+                return Err(stopped_too_early());
+            }
+            match self.hear().map_err(Ending::Broken)? {
+                Some(message) if message == READY => return Ok(()),
+                Some(_) => return Err(Ending::Broken(Broken::Misbehaved)),
+                None if Instant::now() >= deadline => return Err(Ending::Broken(Broken::Late)),
+                None => std::thread::sleep(STEP),
+            }
+        }
+    }
+
+    pub fn socket(&self) -> &OwnedFd {
+        &self.socket
+    }
+
+    /// Returns None if the queue is empty.
+    fn hear(&self) -> Result<Option<Vec<u8>>, Broken> {
+        let mut message = vec![0; READY.len() + 1];
+        match recv(&self.socket, message.as_mut_slice(), RecvFlags::DONTWAIT) {
+            Err(Errno::AGAIN | Errno::INTR) => Ok(None),
+            Ok((1.., length)) => {
+                message.truncate(length);
+                Ok(Some(message))
+            }
+            Ok(_) | Err(_) => Err(Broken::Gone),
+        }
+    }
+
+    pub fn expect_silence(&self) -> Result<(), Broken> {
+        match self.hear()? {
+            None => Ok(()),
+            Some(_) => Err(Broken::Misbehaved),
+        }
+    }
+
+    /// Returns false if the queue is full.
+    fn send(&self, message: &Message) -> Result<bool, Broken> {
+        let message = serde_json::to_vec(message).map_err(|_| Broken::Gone)?;
+        let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
+        loop {
+            return match send(&self.socket, &message, flags) {
+                Ok(_) => Ok(true),
+                Err(Errno::INTR) => continue,
+                Err(Errno::AGAIN | Errno::NOBUFS) => Ok(false),
+                Err(_) => Err(Broken::Gone),
+            };
+        }
+    }
+
+    pub fn take(&mut self, taken: Taken) -> Result<(), Broken> {
+        self.has_begun = true;
+        if !self.send(&Message::Sample(Box::new(taken)))? {
+            self.dropped += 1;
+        }
+        Ok(())
+    }
+
+    fn deliver(
+        &self,
+        message: &Message,
+        deadline: Instant,
+        signals: &Signals,
+    ) -> Result<(), Broken> {
+        while !self.send(message)? {
+            self.expect_silence()?;
+            pause(deadline, signals)?;
+        }
+        Ok(())
+    }
+
+    pub fn close(mut self, mut closing: Closing, deadline: Instant, signals: &Signals) -> u8 {
+        closing.dropped = self.dropped;
+        match self.end(&Message::End(Box::new(closing)), deadline, signals) {
+            Ok(ended) if ended.success() => OK,
+            Ok(_) => self.abort(Broken::Gone),
+            Err(broken) => self.abort(broken),
+        }
+    }
+
+    /// The reason has been said already.
+    pub fn cancel(mut self, status: u8, deadline: Instant, signals: &Signals) -> u8 {
+        match self.end(&Message::Cancel(status), deadline, signals) {
+            Ok(ended) if ended.code() == Some(status.into()) => status,
+            _ => {
+                self.kill();
+                FAILED
+            }
+        }
+    }
+
+    fn end(
+        &mut self,
+        message: &Message,
+        deadline: Instant,
+        signals: &Signals,
+    ) -> Result<ExitStatus, Broken> {
+        self.deliver(message, deadline, signals)?;
+        self.wait_for_exit(deadline, signals)
+    }
+
+    fn kill(&mut self) {
+        let _ = self.writer.kill();
+        self.wait_briefly();
+    }
+
+    fn wait_for_exit(
+        &mut self,
+        deadline: Instant,
+        signals: &Signals,
+    ) -> Result<ExitStatus, Broken> {
+        loop {
+            if let Ok(Some(status)) = self.writer.try_wait() {
+                return Ok(status);
+            }
+            if self.expect_silence() == Err(Broken::Misbehaved) {
+                return Err(Broken::Misbehaved);
+            }
+            pause(deadline, signals)?;
+        }
+    }
+
+    fn wait_briefly(&mut self) -> Option<ExitStatus> {
+        let deadline = Instant::now() + KILL_LIMIT;
+        loop {
+            match self.writer.try_wait() {
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(STEP),
+                answer => return answer.ok().flatten(),
+            }
+        }
+    }
+
+    pub fn abort(mut self, broken: Broken) -> u8 {
+        if broken == Broken::Gone {
+            let status = self.wait_briefly().and_then(|status| status.code());
+            // It has said why.
+            if let Some(status @ (1 | 3)) = status {
+                return status as u8;
+            }
+        }
+        self.kill();
+        match (broken, self.has_begun) {
+            (Broken::Forced, _) => {}
+            (Broken::Late, true) => say("the report was not finished in time. Try: pa report last"),
+            (_, true) => say("the report writer ended unexpectedly. Try: pa report last"),
+            (Broken::Late, false) => say("the report writer did not start in time."),
+            (_, false) => say("the report writer could not start."),
+        }
+        FAILED
+    }
+}
+
+fn pause(deadline: Instant, signals: &Signals) -> Result<(), Broken> {
+    if signals.forced() {
+        return Err(Broken::Forced);
+    }
+    if Instant::now() >= deadline {
+        return Err(Broken::Late);
+    }
+    std::thread::sleep(STEP);
+    Ok(())
+}
+
+fn pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let (family, kind) = (AddressFamily::UNIX, SocketType::SEQPACKET);
+    Ok(socketpair(family, kind, SocketFlags::CLOEXEC, None)?)
+}
+
+fn events(socket: &OwnedFd, wanted: PollFlags, wait: Option<Duration>) -> PollFlags {
+    let mut fds = [PollFd::new(socket, wanted)];
+    let wait = wait.and_then(|wait| Timespec::try_from(wait).ok());
+    match poll(&mut fds, wait.as_ref()) {
+        Ok(_) => fds[0].revents(),
+        Err(_) => PollFlags::empty(),
+    }
+}
+
+pub fn is_open(socket: &OwnedFd) -> bool {
+    let closed = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+    !events(socket, PollFlags::empty(), Some(Duration::ZERO)).intersects(closed)
+}
+
+fn extra_descriptor() -> Result<Option<u32>, String> {
+    let folder = "/proc/self/fd";
+    let explain = |error| format!("cannot read {folder}: {error}");
+    let listed: Vec<u32> = std::fs::read_dir(folder)
+        .map_err(explain)?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    // The one that was used for listing is closed by now.
+    let is_open = |fd: &u32| std::fs::read_link(format!("{folder}/{fd}")).is_ok();
+    Ok(listed.into_iter().find(|fd| *fd > 2 && is_open(fd)))
+}
+
+pub fn write(options: Options) -> u8 {
+    let refuse = |line: String| {
+        say(&line);
+        FAILED
+    };
+    match extra_descriptor() {
+        Ok(None) => {}
+        Ok(Some(fd)) => return refuse(format!("the report writer inherited descriptor {fd}.")),
+        Err(error) => return refuse(error),
+    }
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+        if let Err(error) = signal_hook::flag::register(signal, Arc::default()) {
+            return refuse(format!("cannot ignore signals: {error}"));
+        }
+    }
+    match std::io::stdin().as_fd().try_clone_to_owned() {
+        Ok(socket) => serve(&socket, options),
+        Err(error) => refuse(format!("cannot use the connection: {error}")),
+    }
+}
+
+fn serve(socket: &OwnedFd, options: Options) -> u8 {
+    let mut buffer = vec![0; LARGEST_MESSAGE];
+    let mut receive = || loop {
+        return match recv(socket, buffer.as_mut_slice(), RecvFlags::empty()) {
+            Ok((length, _)) => serde_json::from_slice(&buffer[..length]).ok(),
+            Err(Errno::INTR) => continue,
+            Err(_) => None,
+        };
+    };
+    let Some(Message::Start(start)) = receive() else {
+        return FAILED;
+    };
+    let connection = socket.try_clone().map_err(|error| error.to_string());
+    let writer = connection.and_then(|socket| Writer::new(options, *start, Some(socket)));
+    let mut writer = match writer {
+        Ok(writer) => writer,
+        Err(line) => {
+            say(&line);
+            return FAILED;
+        }
+    };
+    if send(socket, READY, SendFlags::NOSIGNAL).is_err() {
+        return FAILED;
+    }
+    loop {
+        if events(socket, PollFlags::IN, Some(Duration::ZERO)).is_empty() {
+            let wait = writer.show();
+            if events(socket, PollFlags::IN, wait).is_empty() {
+                continue;
+            }
+        }
+        match receive() {
+            Some(Message::Sample(taken)) => {
+                if let Err(line) = writer.take(*taken) {
+                    writer.say(&line);
+                    return FAILED;
+                }
+            }
+            Some(Message::End(closing)) => return writer.finish(Some(*closing)),
+            Some(Message::Cancel(status)) => return status,
+            Some(Message::Start(_)) | None => return writer.finish(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linux::tests::Fake;
+    use crate::record::tests::{no_signals, options, start};
+    use crate::report::{Report, StopReason};
+    use crate::timeline::Loss;
+    use std::path::Path;
+
+    const STATUS: &str = "Name:\tpa\nUid:\t1000\t1000\t1000\t1000\n\
+        Gid:\t1001\t1001\t1001\t1001\nGroups:\t \nCapInh:\t0000000000000000\n\
+        CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n\
+        CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\n";
+    const USER: User = User {
+        uid: 1000,
+        gid: 1001,
+    };
+
+    #[test]
+    fn every_privilege_is_checked() {
+        assert_eq!(USER.wrong_field(STATUS), None);
+        for (field, right, wrong) in [
+            ("Uid", "1000\t1000\t1000\t1000", "1000\t1000\t0\t1000"),
+            ("Uid", "1000\t1000\t1000\t1000", "1000\t1000\t1000\t0"),
+            ("Uid", "1000\t1000\t1000\t1000", "1000\t1000\t1000"),
+            ("Gid", "1001\t1001\t1001\t1001", "0\t1001\t1001\t1001"),
+            ("Groups", " ", "27 "),
+            ("CapInh", "0000000000000000", "0000000800000000"),
+            ("CapPrm", "0000000000000000", "0000000000000001"),
+            ("CapEff", "0000000000000000", "0000000000000001"),
+            ("CapAmb", "0000000000000000", "0000000000000001"),
+            ("NoNewPrivs", "1", "0"),
+        ] {
+            let line = format!("{field}:\t{right}\n");
+            assert_eq!(STATUS.matches(&line).count(), 1, "{line}");
+            let changed = STATUS.replace(&line, &format!("{field}:\t{wrong}\n"));
+            assert_eq!(USER.wrong_field(&changed), Some(field));
+            let absent = STATUS.replace(&line, "");
+            assert_eq!(USER.wrong_field(&absent), Some(field));
+        }
+    }
+
+    #[test]
+    fn only_an_ordinary_user_counts() {
+        let from = |uid: Option<&str>, gid: Option<&str>| {
+            User::from_sudo(|name| match name {
+                "SUDO_UID" => uid.map(String::from),
+                _ => gid.map(String::from),
+            })
+        };
+        assert_eq!(from(Some("1000"), Some("1001")), Some(USER));
+        assert!(from(Some("4294967294"), Some("1")).is_some());
+        for wrong in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "1.0",
+            "x",
+            "4294967295",
+            "4294967296",
+            "\u{663}",
+        ] {
+            assert_eq!(from(Some(wrong), Some("1001")), None, "{wrong:?}");
+            assert_eq!(from(Some("1000"), Some(wrong)), None, "{wrong:?}");
+        }
+        assert_eq!(from(None, Some("1001")), None);
+        assert_eq!(from(Some("1000"), None), None);
+    }
+
+    /// A first message, three samples and a closing message.
+    fn script(fake: &mut Fake, target: &crate::linux::Target) -> Vec<Message> {
+        let mut at: crate::record::Now = serde_json::from_value(serde_json::json!({
+            "awake_ns": 70_000_000_000_u64, "boot_ns": 70_000_000_000_u64,
+            "utc_ms": 1_798_000_000_000_i64,
+        }))
+        .unwrap();
+        let mut messages = vec![Message::Start(Box::new(start(target)))];
+        for number in 1..=3 {
+            messages.push(Message::Sample(Box::new(Taken {
+                number,
+                at,
+                skipped: 0,
+                late: number - 1,
+                readings: target.sample().unwrap(),
+                children: (number == 1).then(|| target.children()),
+                collector: None,
+            })));
+            at = at.later(100);
+            fake.write(
+                "42/io",
+                &format!("read_bytes: 0\nwrite_bytes: {number}000\ncancelled_write_bytes: 0\n"),
+            );
+        }
+        messages.push(Message::End(Box::new(Closing {
+            at,
+            stop: serde_json::from_str(r#"{"reason": "interrupt", "exit": null}"#).unwrap(),
+            taken: 3,
+            skipped: 1,
+            dropped: 0,
+            children: Some(target.children()),
+            collector: None,
+        })));
+        messages
+    }
+
+    fn sent(messages: &[Message], output: &Path) -> (u8, Report) {
+        let (ours, theirs) = pair().unwrap();
+        for message in messages {
+            let message = serde_json::to_vec(message).unwrap();
+            send(&ours, &message, SendFlags::DONTWAIT).unwrap();
+        }
+        // The writer reads what was sent before it notices the end.
+        rustix::net::shutdown(&ours, rustix::net::Shutdown::Write).unwrap();
+        let status = serve(&theirs, options(output.into()));
+        (status, crate::store::open(output).unwrap().0)
+    }
+
+    #[test]
+    fn both_ways_give_the_same_report() {
+        let (mut fake, target) = Fake::new("same");
+        let messages = script(&mut fake, &target);
+        let (status, received) = sent(&messages, &fake.path.join("sent"));
+        assert_eq!(status, OK);
+
+        let here = fake.path.join("here");
+        let mut writer = None;
+        for message in messages {
+            match message {
+                Message::Start(start) => {
+                    writer = Writer::new(options(here.clone()), *start, None).ok();
+                }
+                Message::Sample(taken) => writer.as_mut().unwrap().take(*taken).unwrap(),
+                Message::End(closing) => {
+                    assert_eq!(writer.take().unwrap().finish(Some(*closing)), OK);
+                }
+                Message::Cancel(_) => unreachable!(),
+            }
+        }
+        let (direct, _) = crate::store::open(&here).unwrap();
+        let comparable = |mut report: Report| {
+            report.saved_utc = report.started_utc;
+            let mut json = serde_json::to_value(&report).unwrap();
+            json.as_object_mut().unwrap().remove("analyzer");
+            json
+        };
+        assert_eq!(direct.recent.len(), 3);
+        assert_eq!(comparable(received), comparable(direct));
+    }
+
+    #[test]
+    fn a_connection_that_closes_early_is_reported() {
+        let (mut fake, target) = Fake::new("closes");
+        let mut messages = script(&mut fake, &target);
+        messages.pop();
+        let (status, report) = sent(&messages, &fake.path.join("lost"));
+        assert_eq!(status, FAILED);
+        assert_eq!(report.stop.unwrap().reason, StopReason::ConnectionLost);
+        assert_eq!(report.samples.dropped_at_end, Some(Loss::Unknown));
+        assert_eq!((report.recent.len(), report.duration_ms), (3, 200));
+
+        messages.truncate(1);
+        let (ours, theirs) = pair().unwrap();
+        let first = serde_json::to_vec(&messages[0]).unwrap();
+        send(&ours, &first, SendFlags::empty()).unwrap();
+        drop(ours);
+        let nothing = fake.path.join("nothing");
+        assert_eq!(serve(&theirs, options(nothing.clone())), FAILED);
+        assert!(!nothing.exists());
+    }
+
+    #[test]
+    fn a_full_queue_drops_samples_without_waiting() {
+        let (mut fake, target) = Fake::new("queue");
+        let (socket, theirs) = pair().unwrap();
+        let writer = Command::new("sleep").arg("60").stdin(theirs).spawn();
+        let mut connection = Connection {
+            writer: writer.unwrap(),
+            socket,
+            dropped: 0,
+            has_begun: false,
+        };
+        while connection.dropped < 3 {
+            for message in script(&mut fake, &target) {
+                if let Message::Sample(taken) = message {
+                    let before = Instant::now();
+                    connection.take(*taken).unwrap();
+                    assert!(before.elapsed() < Duration::from_millis(500));
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        assert_eq!(connection.cancel(3, deadline, &no_signals()), FAILED);
+        assert!(deadline.elapsed() < Duration::from_secs(2));
+    }
+}

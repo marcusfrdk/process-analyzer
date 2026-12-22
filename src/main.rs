@@ -6,6 +6,7 @@ compile_error!(
 mod linux;
 mod record;
 mod report;
+mod split;
 mod store;
 mod timeline;
 
@@ -20,6 +21,7 @@ use jiff::tz::TimeZone;
 
 use record::{FAILED, OK, Options, USAGE};
 use report::{print_error, print_lines, print_out, say};
+use split::Role;
 
 const USAGE_LINES: &str = "pa PID [--duration TIME] [--interval TIME] [--label TEXT]
               [--output FILE] [--quiet]
@@ -166,28 +168,49 @@ fn main() -> ExitCode {
         }
     };
 
-    if rustix::process::geteuid().is_root() || rustix::process::getuid().is_root() {
-        say("running as root or with sudo is not supported yet.");
-        return ExitCode::from(USAGE);
-    }
-
+    let role = match split::role(args.first().map(OsString::as_os_str)) {
+        Ok(role) => role,
+        Err((status, line)) => {
+            say(&line);
+            return ExitCode::from(status);
+        }
+    };
+    let account = match &role {
+        Role::Copy(user) => user.account(),
+        _ => None,
+    };
     ExitCode::from(match (cli.command, cli.pid) {
-        (Some(Command::Report { which, .. }), _) if which == "list" => list_reports(),
-        (Some(Command::Report { which, json }), _) => show_report(&which, json),
-        (None, Some(pid)) => record::run(Options {
-            pid,
-            duration_ms: cli.duration,
-            interval_ms: cli.interval,
-            label: cli.label.map(|label| linux::text(label.as_bytes())),
-            output: cli.output,
-            quiet: cli.quiet,
-        }),
+        (Some(Command::Report { which, json }), _) => match role {
+            Role::Root(user) => {
+                let error = user.take_over();
+                say(&format!("cannot continue as the user of sudo: {error}"));
+                FAILED
+            }
+            _ if which == "list" => list_reports(account),
+            _ => show_report(account, &which, json),
+        },
+        (None, Some(pid)) => {
+            let options = Options {
+                pid,
+                duration_ms: cli.duration,
+                interval_ms: cli.interval,
+                label: cli.label.map(|label| linux::text(label.as_bytes())),
+                output: cli.output,
+                quiet: cli.quiet,
+                account,
+            };
+            match role {
+                Role::Ordinary => record::run(options, None),
+                Role::Root(user) => record::run(options, Some(user)),
+                Role::Copy(_) => split::write(options),
+            }
+        }
         (None, None) => USAGE,
     })
 }
 
-fn show_report(which: &OsStr, json: bool) -> u8 {
-    let opened = store::find(which).and_then(|path| store::open(&path));
+fn show_report(account: Option<u32>, which: &OsStr, json: bool) -> u8 {
+    let opened = store::find(account, which).and_then(|path| store::open(&path));
     match opened {
         Ok((_, text)) if json => print_out(&report::escape_json(&text)),
         Ok((report, _)) => {
@@ -201,8 +224,8 @@ fn show_report(which: &OsStr, json: bool) -> u8 {
     OK
 }
 
-fn list_reports() -> u8 {
-    let (entries, problems) = match store::history("") {
+fn list_reports(account: Option<u32>) -> u8 {
+    let (entries, problems) = match store::history(account, "") {
         Ok(found) => found,
         Err(error) => {
             say(&error);

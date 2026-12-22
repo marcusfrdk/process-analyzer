@@ -2,6 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File};
 use std::io::{Read, Seek, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -14,14 +15,29 @@ use crate::report::{Report, Utc};
 const FOLDER: &str = ".local/share/process-analyzer/reports";
 const LARGEST_REPORT: u64 = 64 * 1024 * 1024;
 
-pub fn home() -> Result<PathBuf, String> {
-    std::env::home_dir()
-        .filter(|home| home.is_absolute())
-        .ok_or_else(|| "your home folder is unknown, because HOME is not set".into())
+/// Under sudo, `account` is the user who called it, and HOME can be root's.
+pub fn history_folder(account: Option<u32>) -> Result<PathBuf, String> {
+    let (home, why) = match account {
+        None => (std::env::home_dir(), "HOME is not set".into()),
+        Some(uid) => {
+            let accounts = std::fs::read("/etc/passwd")
+                .map_err(|error| format!("cannot read /etc/passwd: {error}"))?;
+            let why = format!("user {uid} is not in /etc/passwd");
+            (home_of(uid, &accounts), why)
+        }
+    };
+    let home = home.filter(|home| home.is_absolute());
+    let home = home.ok_or_else(|| format!("your home folder is unknown, because {why}"))?;
+    Ok(home.join(FOLDER))
 }
 
-pub fn history_folder() -> Result<PathBuf, String> {
-    Ok(home()?.join(FOLDER))
+fn home_of(uid: u32, accounts: &[u8]) -> Option<PathBuf> {
+    accounts.split(|byte| *byte == b'\n').find_map(|line| {
+        let mut fields = line.split(|byte| *byte == b':');
+        let its_uid = std::str::from_utf8(fields.nth(2)?).ok()?;
+        let home = fields.nth(2)?;
+        (its_uid.parse() == Ok(uid)).then(|| OsStr::from_bytes(home).into())
+    })
 }
 
 #[derive(Debug)]
@@ -50,9 +66,9 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn in_history() -> Result<Store, String> {
+    pub fn in_history(account: Option<u32>) -> Result<Store, String> {
         let remedy = "Choose another place with --output FILE.";
-        let folder = history_folder().map_err(|error| format!("{error}. {remedy}"))?;
+        let folder = history_folder(account).map_err(|error| format!("{error}. {remedy}"))?;
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -326,8 +342,8 @@ fn looks_like_an_id(name: &str) -> bool {
         && (bytes[8], bytes[15], bytes[16]) == (b'T', b'Z', b'-')
 }
 
-pub fn history(beginning: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
-    let folder = history_folder()?;
+pub fn history(account: Option<u32>, beginning: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
+    let folder = history_folder(account)?;
     let files = match std::fs::read_dir(&folder) {
         Ok(files) => files,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
@@ -372,13 +388,13 @@ pub fn history(beginning: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
     Ok((entries, problems))
 }
 
-pub fn find(wanted: &OsStr) -> Result<PathBuf, String> {
+pub fn find(account: Option<u32>, wanted: &OsStr) -> Result<PathBuf, String> {
     let text = wanted.to_string_lossy();
     if text.contains('/') || text.ends_with(".json") {
         return Ok(wanted.into());
     }
     let beginning = if text == "last" { "" } else { &text };
-    let (entries, problems) = history(beginning)?;
+    let (entries, problems) = history(account, beginning)?;
     let unreadable = || match problems.first() {
         Some(problem) => problem.clone(),
         None if text == "last" => "there are no saved reports yet.".into(),
@@ -630,6 +646,27 @@ mod tests {
             }
             assert!(reads > 10, "only {reads} reads");
         });
+    }
+
+    #[test]
+    fn a_home_comes_from_the_account() {
+        let accounts = b"root:x:0:0:root:/root:/bin/bash\n\
+            broken\n\
+            1000:x:7:7::/seven:/bin/sh\n\
+            anna:x:1000:1000:Anna,,,:/home/anna:/bin/bash\n\
+            bo:x:10001:1000::relative:/bin/sh\n";
+        let home = |uid| home_of(uid, accounts);
+        assert_eq!(home(1000), Some("/home/anna".into()));
+        assert_eq!(home(7), Some("/seven".into()));
+        assert_eq!((home(1), home(100)), (None, None));
+
+        let absent = history_folder(Some(u32::MAX - 1)).unwrap_err();
+        assert!(
+            absent.contains("4294967294 is not in /etc/passwd"),
+            "{absent}"
+        );
+        let refused = Store::in_history(Some(u32::MAX - 1)).err().unwrap();
+        assert!(refused.contains("--output FILE"), "{refused}");
     }
 
     #[test]

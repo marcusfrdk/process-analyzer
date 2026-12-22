@@ -12,13 +12,14 @@ Records the CPU, memory, threads, file descriptors and disk I/O of a running Lin
 ```sh
 git clone https://github.com/marcusfrdk/process-analyzer.git
 cd process-analyzer
-cargo install --locked --path .
+cargo build --release --locked
+sudo install target/release/pa /usr/local/bin/
 ```
 
 ## Uninstallation
 
 ```sh
-cargo uninstall process-analyzer
+sudo rm /usr/local/bin/pa
 ```
 
 This keeps your saved reports.
@@ -28,6 +29,7 @@ This keeps your saved reports.
 ```sh
 pa PID                  # record until Ctrl+C
 pa PID --duration 10m   # record for ten minutes
+sudo pa PID             # record a process that requires root
 pa report last          # show the latest report
 pa report list          # list all reports
 ```

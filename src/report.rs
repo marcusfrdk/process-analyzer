@@ -9,8 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::linux::Exit;
 use crate::timeline::{
-    Child, Event, Exe, METRICS, Metric, Peak, Point, Reading, Reason, Recorder, SLOTS, Slot, Stat,
-    Values,
+    Child, Event, Exe, Loss, METRICS, Metric, Peak, Point, Reading, Reason, Recorder, SLOTS, Slot,
+    Stat, Values,
 };
 
 pub const SCHEMA_VERSION: u64 = 1;
@@ -83,8 +83,9 @@ pub enum StopReason {
     Hangup,
     TargetExited,
     IdentityLost,
-    Protected,
+    AccessLost,
     AnalyzerError,
+    ConnectionLost,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,11 +101,37 @@ pub struct Analyzer {
     pub pid: u32,
     pub start_ticks: u64,
     pub boot_id: String,
+    #[serde(flatten)]
+    pub total: Use,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_memory_is: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<Use>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<Use>,
+    /// Always false: a file cannot contain the cost of writing itself.
+    pub final_save_included: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Use {
     pub cpu_ms: Figure,
     pub peak_memory_bytes: Reading<u64>,
     pub report_bytes_written: u64,
-    /// Always false: a file cannot contain the cost of writing itself.
-    pub final_save_included: bool,
+}
+
+impl Use {
+    pub fn plus(&self, other: &Use) -> Use {
+        let peaks = (&self.peak_memory_bytes, &other.peak_memory_bytes);
+        Use {
+            cpu_ms: Figure(self.cpu_ms.0 + other.cpu_ms.0),
+            peak_memory_bytes: match peaks {
+                (Reading::Value(one), Reading::Value(two)) => Reading::Value(one + two),
+                (Reading::Value(_), missing) | (missing, _) => missing.clone(),
+            },
+            report_bytes_written: self.report_bytes_written + other.report_bytes_written,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,6 +165,8 @@ pub struct Samples {
     pub taken: u64,
     pub skipped: u64,
     pub dropped: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_at_end: Option<Loss>,
     pub late: u64,
 }
 
@@ -433,7 +462,8 @@ impl Report {
             schema_version: SCHEMA_VERSION,
             app_version: env!("CARGO_PKG_VERSION").into(),
             id: id.into(),
-            state: match end {
+            state: match end.map(|end| end.stop.reason) {
+                Some(StopReason::ConnectionLost) => State::Incomplete,
                 Some(_) => State::Complete,
                 None => State::Recording,
             },
@@ -450,9 +480,10 @@ impl Report {
             asleep_ms: recorder.asleep_ms,
             failed_saves,
             samples: Samples {
-                taken: recorder.taken,
+                taken: recorder.taken + recorder.dropped,
                 skipped: recorder.skipped,
                 dropped: recorder.dropped,
+                dropped_at_end: recorder.dropped_at_end,
                 late: recorder.late,
             },
             resolution: Resolution {
@@ -1102,7 +1133,7 @@ impl Report {
         }
         let stop = self.stop.as_ref();
         match stop.map(|stop| (stop.reason, stop.exit)) {
-            Some((StopReason::Protected, _)) => alert("Became protected".into()),
+            Some((StopReason::AccessLost, _)) => alert("Lost access to the process".into()),
             Some((StopReason::IdentityLost, _)) => alert("Lost track of the process".into()),
             Some((StopReason::AnalyzerError, _)) => alert("Stopped by an internal error".into()),
             Some((StopReason::TargetExited, exit)) => match exit {
@@ -1198,6 +1229,7 @@ impl Report {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::timeline::Running;
     use crate::timeline::tests::{FAILED, exe, recorder, sample};
 
     pub fn facts() -> Facts {
@@ -1230,9 +1262,14 @@ pub mod tests {
             pid: 1,
             start_ticks: 2,
             boot_id: "boot".into(),
-            cpu_ms: Figure(10.0),
-            peak_memory_bytes: Reading::Value(5 << 20),
-            report_bytes_written: 0,
+            total: Use {
+                cpu_ms: Figure(10.0),
+                peak_memory_bytes: Reading::Value(5 << 20),
+                report_bytes_written: 0,
+            },
+            peak_memory_is: None,
+            collector: None,
+            writer: None,
             final_save_included: false,
         }
     }
@@ -1358,7 +1395,7 @@ pub mod tests {
     #[test]
     fn every_listed_part_is_present() {
         let mut recorder = with(Metric::ReadBytes, &[FAILED, FAILED]);
-        recorder.children(0, 0, Reading::Value(Vec::new()));
+        recorder.children(0, 0, Reading::Value(Running::default()));
         let report = build(&recorder, None);
         let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
         for part in [
@@ -1437,16 +1474,48 @@ pub mod tests {
         recorder.children(
             2000,
             0,
-            Reading::Value(vec![Child {
-                pid: 9,
-                name: "kid".into(),
-            }]),
+            Reading::Value(
+                std::iter::once(Child {
+                    pid: 9,
+                    name: "kid".into(),
+                })
+                .collect(),
+            ),
         );
         let report = build(&recorder, Some((StopReason::Duration, None)));
         let json = report.to_json();
         let opened = Report::parse(json.as_bytes()).unwrap();
         assert_eq!(opened.to_json(), json);
         assert_eq!(summary(&opened), summary(&report));
+    }
+
+    #[test]
+    fn a_lost_connection_leaves_an_incomplete_report() {
+        let mut recorder = with(Metric::Rss, &[Reading::Value(1), Reading::Value(2)]);
+        recorder.close(None);
+        let report = build(&recorder, Some((StopReason::ConnectionLost, None)));
+        assert_eq!(report.state, State::Incomplete);
+        assert_eq!(notes(&report, &view()), ["Incomplete"]);
+        let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+        assert_eq!(json["stop"]["reason"], "connection_lost");
+        assert_eq!(json["samples"]["dropped_at_end"], "unknown");
+        let opened = Report::parse(report.to_json().as_bytes()).unwrap();
+        assert_eq!(opened.samples.dropped_at_end, Some(Loss::Unknown));
+    }
+
+    #[test]
+    fn the_use_of_two_processes_adds_up() {
+        let used = |cpu_ms, peak_memory_bytes| Use {
+            cpu_ms: Figure(cpu_ms),
+            peak_memory_bytes,
+            report_bytes_written: 7,
+        };
+        let both = used(1.5, Reading::Value(10)).plus(&used(2.0, Reading::Value(20)));
+        assert_eq!(both.cpu_ms, Figure(3.5));
+        assert_eq!(both.peak_memory_bytes, Reading::Value(30));
+        assert_eq!(both.report_bytes_written, 14);
+        let unknown = used(1.0, Reading::Value(10)).plus(&used(1.0, FAILED));
+        assert_eq!(unknown.peak_memory_bytes, FAILED);
     }
 
     #[test]
@@ -1736,7 +1805,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             assert_eq!(exited(Exit::Missing(why)), ["Exited, cause unknown"]);
         }
         for (reason, note) in [
-            (StopReason::Protected, "Became protected"),
+            (StopReason::AccessLost, "Lost access to the process"),
             (StopReason::IdentityLost, "Lost track of the process"),
             (StopReason::AnalyzerError, "Stopped by an internal error"),
         ] {

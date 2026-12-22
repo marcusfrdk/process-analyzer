@@ -595,27 +595,6 @@ fn an_analyzer_error_still_saves_the_recording() {
     assert_eq!(report["state"], "complete");
 }
 
-fn terminal() -> (File, String) {
-    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
-    let window = openpt(flags).unwrap();
-    grantpt(&window).unwrap();
-    unlockpt(&window).unwrap();
-    let path = ptsname(&window, Vec::new()).unwrap().into_string().unwrap();
-    (window.into(), path)
-}
-
-fn open_terminal(path: &str) -> File {
-    use std::os::unix::fs::OpenOptionsExt;
-    let flags = rustix::fs::OFlags::NOCTTY.bits().cast_signed();
-    File::options()
-        .read(true)
-        .write(true)
-        .custom_flags(flags)
-        .open(path)
-        .unwrap()
-}
-
 fn screen(written: &str, columns: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     let (mut row, mut column) = (0, 0);
