@@ -1,0 +1,1081 @@
+//! Process handles, reading and parsing `/proc`, and the exit cause.
+
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::time::Duration;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags};
+use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use serde::{Deserialize, Serialize};
+
+use crate::timeline::{Child, Exe, METRICS, Metric, Reading, Readings, Reason, Values};
+
+/// Flags in `/proc/PID/stat`, from the kernel's `sched.h`.
+const PF_EXITING: u64 = 0x4;
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+/// Converts text from outside. Invalid bytes become `\xNN`.
+pub fn text(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            text.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    text
+}
+
+fn open_folder(at: impl std::os::fd::AsFd, path: &str) -> Result<OwnedFd, Errno> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    rustix::fs::openat(at, path, flags, Mode::empty())
+}
+
+fn read(folder: &OwnedFd, path: &str) -> Result<Vec<u8>, Errno> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    let file = rustix::fs::openat(folder, path, flags, Mode::empty())?;
+    let mut bytes = Vec::new();
+    match File::from(file).read_to_end(&mut bytes) {
+        Ok(_) => Ok(bytes),
+        Err(error) => Err(Errno::from_io_error(&error).unwrap_or(Errno::IO)),
+    }
+}
+
+fn reason(error: Errno) -> Reason {
+    match error {
+        Errno::ACCESS | Errno::PERM => Reason::Denied,
+        Errno::NOENT => Reason::Unsupported,
+        _ => Reason::Failed,
+    }
+}
+
+/// The fields used from `/proc/PID/stat`.
+#[derive(Debug, PartialEq)]
+struct Stat {
+    name: String,
+    state: u8,
+    parent: u32,
+    flags: u64,
+    cpu_ticks: u64,
+    children_cpu_ticks: u64,
+    threads: u64,
+    start_ticks: u64,
+}
+
+fn parse_stat(bytes: &[u8]) -> Option<Stat> {
+    // The name can contain anything, including brackets and newlines. Only the
+    // last closing bracket ends it.
+    let open = bytes.iter().position(|b| *b == b'(')?;
+    let close = bytes.iter().rposition(|b| *b == b')')?;
+    let name = text(bytes.get(open + 1..close)?);
+    let rest = std::str::from_utf8(&bytes[close + 1..]).ok()?;
+    let fields: Vec<&str> = rest.split_ascii_whitespace().collect();
+    // proc_pid_stat(5) numbers the fields from 1, and the state is field 3.
+    let number = |field: usize| fields.get(field - 3)?.parse::<u64>().ok();
+    Some(Stat {
+        name,
+        state: *fields.first()?.as_bytes().first()?,
+        parent: number(4)?.try_into().ok()?,
+        flags: number(9)?,
+        cpu_ticks: number(14)?.checked_add(number(15)?)?,
+        children_cpu_ticks: number(16)?.checked_add(number(17)?)?,
+        threads: number(20)?,
+        start_ticks: number(22)?,
+    })
+}
+
+/// What follows `key` at the start of a line.
+fn after<'a>(bytes: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    let mut lines = bytes.split(|b| *b == b'\n');
+    lines.find_map(|line| line.strip_prefix(key.as_bytes()))
+}
+
+fn first_number(bytes: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    text.split_ascii_whitespace().next()?.parse().ok()
+}
+
+/// The number after `key`. A missing line means that this kernel does not
+/// supply the value.
+fn number(file: &Result<Vec<u8>, Errno>, key: &str) -> Reading<u64> {
+    let bytes = match file {
+        Ok(bytes) => bytes,
+        Err(error) => return Reading::missing(reason(*error)),
+    };
+    match after(bytes, key).map(first_number) {
+        Some(Some(value)) => Reading::Value(value),
+        Some(None) => Reading::missing(Reason::Failed),
+        None => Reading::missing(Reason::Unsupported),
+    }
+}
+
+/// A size such as `VmRSS:  1234 kB`, in bytes.
+fn size(file: &Result<Vec<u8>, Errno>, key: &str) -> Reading<u64> {
+    number(file, key).map(|kib| kib.saturating_mul(1024))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Liveness {
+    Alive,
+    Exited,
+    /// The handle can no longer answer.
+    Unknown,
+}
+
+/// Why a target cannot be observed.
+#[derive(Debug, PartialEq)]
+pub enum OpenError {
+    Absent,
+    Hidden,
+    Exited,
+    Thread {
+        owner: Option<(u32, Option<String>)>,
+    },
+    Inconclusive,
+    System(&'static str, Errno),
+}
+
+impl OpenError {
+    pub fn message(&self, pid: u32) -> Vec<String> {
+        let line = match self {
+            OpenError::Absent => format!("error: there is no process {pid}."),
+            OpenError::Hidden => format!(
+                "error: process {pid} exists, but this system hides it from you (see hidepid in proc(5))."
+            ),
+            OpenError::Exited => format!(
+                "error: process {pid} has already exited. Its parent has not collected it yet."
+            ),
+            OpenError::Thread { owner: None } => format!(
+                "error: {pid} is a thread, not a process. The process that owns it cannot be read."
+            ),
+            OpenError::Thread {
+                owner: Some((owner, name)),
+            } => {
+                let name = name.as_ref().map(|name| format!(" ({name})"));
+                return vec![
+                    format!(
+                        "error: {pid} is a thread of process {owner}{}, not a process.",
+                        name.unwrap_or_default()
+                    ),
+                    format!("Run: process-analyzer {owner}"),
+                ];
+            }
+            OpenError::Inconclusive => {
+                format!("error: process {pid} does not exist or is not accessible.")
+            }
+            OpenError::System(what, error) => format!("error: {what}: {error}"),
+        };
+        vec![line]
+    }
+}
+
+/// Decides what the kernel's answers mean. `owner` is the process that the
+/// folder says it belongs to. Returns None if the target can be used.
+fn classify(
+    pid: u32,
+    folder: Result<(), Errno>,
+    pidfd: Result<Liveness, Errno>,
+    owner: Option<u32>,
+) -> Option<OpenError> {
+    let is_hidden = matches!(folder, Err(Errno::NOENT | Errno::PERM | Errno::ACCESS));
+    match pidfd {
+        Ok(Liveness::Exited) => Some(OpenError::Exited),
+        Ok(Liveness::Alive) if folder.is_ok() => None,
+        Ok(Liveness::Alive) if is_hidden => Some(OpenError::Hidden),
+        Ok(_) => Some(OpenError::Inconclusive),
+        Err(Errno::SRCH) => Some(OpenError::Absent),
+        Err(Errno::NOSYS) => Some(OpenError::System(
+            "this kernel has no process handles; Linux 5.3 or newer is needed",
+            Errno::NOSYS,
+        )),
+        // Older kernels answer EINVAL for a thread, but also in other cases.
+        // The folder can still settle it.
+        Err(error @ (Errno::NOENT | Errno::INVAL)) => match owner {
+            Some(owner) if owner != pid => Some(OpenError::Thread {
+                owner: Some((owner, None)),
+            }),
+            None if error == Errno::NOENT => Some(OpenError::Thread { owner: None }),
+            _ => Some(OpenError::Inconclusive),
+        },
+        Err(_) => Some(OpenError::Inconclusive),
+    }
+}
+
+/// How the target ended, as far as the kernel says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exit {
+    Code(u8),
+    Signal(u8),
+    Missing(NoExit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoExit {
+    Unsupported,
+    Timeout,
+    Denied,
+    Failed,
+}
+
+/// `struct pidfd_info` from `linux/pidfd.h`, as of Linux 7.0.
+#[repr(C)]
+#[derive(Default)]
+struct PidfdInfo {
+    mask: u64,
+    cgroup_id: u64,
+    ids: [u32; 11],
+    exit_code: i32,
+    coredump: [u32; 2],
+    supported_mask: u64,
+}
+
+const INFO_EXIT: u64 = 1 << 3;
+const INFO_SUPPORTED_MASK: u64 = 1 << 5;
+
+#[allow(unsafe_code)]
+fn pidfd_info(pidfd: &OwnedFd) -> Result<PidfdInfo, Errno> {
+    use rustix::ioctl::{Updater, ioctl, opcode};
+    const GET_INFO: rustix::ioctl::Opcode = opcode::read_write::<PidfdInfo>(0xFF, 11);
+    let mut info = PidfdInfo {
+        mask: INFO_EXIT | INFO_SUPPORTED_MASK,
+        ..PidfdInfo::default()
+    };
+    // SAFETY: PIDFD_GET_INFO takes a pointer to a `struct pidfd_info` and
+    // reads and writes at most the size encoded in the opcode, which is the
+    // size of `PidfdInfo`. That type is `repr(C)`, has the kernel's layout
+    // without padding, and is valid for every bit pattern. `info` is
+    // initialized and exclusively borrowed for the whole call. A descriptor or
+    // kernel that does not know the opcode returns an error and writes nothing.
+    unsafe { ioctl(pidfd, Updater::<GET_INFO, _>::new(&mut info))? };
+    Ok(info)
+}
+
+/// Returns None while an answer can still come.
+fn interpret_exit(answer: Result<PidfdInfo, Errno>) -> Option<Exit> {
+    let missing = |reason| Some(Exit::Missing(reason));
+    match answer {
+        Ok(info) if info.mask & INFO_EXIT != 0 => {
+            // The same encoding as in wait(2).
+            let signal = (info.exit_code & 0x7f) as u8;
+            Some(match signal {
+                0 => Exit::Code((info.exit_code >> 8) as u8),
+                _ => Exit::Signal(signal),
+            })
+        }
+        Ok(info)
+            if info.mask & INFO_SUPPORTED_MASK != 0 && info.supported_mask & INFO_EXIT == 0 =>
+        {
+            missing(NoExit::Unsupported)
+        }
+        Ok(_) => None,
+        Err(Errno::NOTTY | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+            missing(NoExit::Unsupported)
+        }
+        Err(Errno::PERM | Errno::ACCESS) => missing(NoExit::Denied),
+        Err(Errno::INTR | Errno::AGAIN) => None,
+        Err(_) => missing(NoExit::Failed),
+    }
+}
+
+/// Handles to one process. Every file is read through `folder`, which belongs
+/// to the process and not to its number.
+#[derive(Debug)]
+pub struct Target {
+    pub pid: u32,
+    /// Start time in clock ticks since boot.
+    pub start_ticks: u64,
+    root: OwnedFd,
+    folder: OwnedFd,
+    pidfd: OwnedFd,
+    /// Whether the size of an `fd` folder is the number of descriptors.
+    fd_size_counts: bool,
+}
+
+impl Target {
+    pub fn open(pid: u32) -> Result<Target, OpenError> {
+        let root = open_folder(rustix::fs::CWD, "/proc")
+            .map_err(|error| OpenError::System("cannot open /proc", error))?;
+        let raw_pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
+        let raw_pid = raw_pid.ok_or(OpenError::Absent)?;
+
+        // The order matters. An exited process keeps its PID until its parent
+        // has collected it, and reading through the folder handle fails after
+        // that. If `stat` can still be read once the pidfd is open, then the
+        // PID was not given away in between, and both handles belong to the
+        // same process.
+        let folder = open_folder(&root, &pid.to_string());
+        let pidfd = pidfd_open(raw_pid, PidfdFlags::empty());
+        let stat = match &folder {
+            Ok(folder) => read(folder, "stat").ok(),
+            Err(_) => None,
+        };
+        let stat = stat.as_deref().and_then(parse_stat);
+
+        // A readable file does not prove that the process is alive. Only the
+        // pidfd does.
+        let alive = pidfd.as_ref().map(liveness).map_err(|error| *error);
+        let owner = folder.as_ref().ok().and_then(|folder| {
+            let owner = first_number(after(&read(folder, "status").ok()?, "Tgid:")?)?;
+            u32::try_from(owner).ok()
+        });
+        let opened = folder.as_ref().map(|_| ()).map_err(|error| *error);
+        match classify(pid, opened, alive, owner) {
+            None => {}
+            Some(OpenError::Thread {
+                owner: Some((owner, _)),
+            }) => {
+                let stat = read(&root, &format!("{owner}/stat")).ok();
+                let name = stat.as_deref().and_then(parse_stat).map(|stat| stat.name);
+                return Err(OpenError::Thread {
+                    owner: Some((owner, name)),
+                });
+            }
+            Some(error) => return Err(error),
+        }
+        match (folder, pidfd, stat) {
+            (Ok(folder), Ok(pidfd), Some(stat)) => Ok(Target {
+                pid,
+                start_ticks: stat.start_ticks,
+                // This process always has open descriptors, so a size of 0
+                // means that the kernel does not count them.
+                fd_size_counts: rustix::fs::statat(&root, "self/fd", AtFlags::empty())
+                    .is_ok_and(|stat| stat.st_size > 0),
+                root,
+                folder,
+                pidfd,
+            }),
+            _ => Err(OpenError::Inconclusive),
+        }
+    }
+
+    pub fn pidfd(&self) -> &OwnedFd {
+        &self.pidfd
+    }
+
+    pub fn liveness(&self) -> Liveness {
+        liveness(&self.pidfd)
+    }
+
+    /// Reads everything, then checks the process handle again. If the target
+    /// is gone by then, the readings are discarded even if all files were
+    /// readable, because an exited process still shows zeros.
+    pub fn sample(&self) -> Result<Readings, Liveness> {
+        let readings = self.read_all();
+        match self.liveness() {
+            Liveness::Alive => Ok(readings),
+            gone => Err(gone),
+        }
+    }
+
+    fn read_all(&self) -> Readings {
+        let stat = match read(&self.folder, "stat") {
+            Ok(bytes) => parse_stat(&bytes).ok_or(Reason::Failed),
+            Err(error) => Err(reason(error)),
+        };
+        let descriptors = self.descriptors();
+        let limits = read(&self.folder, "limits");
+        let io = read(&self.folder, "io");
+        let exe = self.exe();
+        // Read last: a dying main thread gives up its memory before its
+        // descriptors. If the memory is still here, the count was real.
+        let status = read(&self.folder, "status");
+        let meminfo = read(&self.root, "meminfo");
+        let vmstat = read(&self.root, "vmstat");
+
+        let from_stat = |value: fn(&Stat) -> u64| match &stat {
+            Ok(stat) => Reading::Value(value(stat)),
+            Err(reason) => Reading::missing(*reason),
+        };
+        let rss = size(&status, "VmRSS:");
+        let main_thread_exited = stat.as_ref().is_ok_and(|stat| {
+            matches!(stat.state, b'Z' | b'X')
+                || stat.flags & PF_EXITING != 0
+                || (rss.reason() == Some(Reason::Unsupported) && stat.flags & PF_KTHREAD == 0)
+        });
+        let unless_exited = |reading| match main_thread_exited {
+            true => Reading::missing(Reason::MainThreadExited),
+            false => reading,
+        };
+
+        let mut values: Values = [const {
+            Reading::Missing {
+                missing: Reason::Failed,
+            }
+        }; METRICS.len()];
+        let mut set = |metric: Metric, reading| values[metric as usize] = reading;
+        set(Metric::Cpu, from_stat(|stat| stat.cpu_ticks));
+        set(
+            Metric::ChildrenCpu,
+            from_stat(|stat| stat.children_cpu_ticks),
+        );
+        set(Metric::Threads, from_stat(|stat| stat.threads));
+        set(Metric::Rss, unless_exited(rss));
+        set(Metric::Swap, unless_exited(size(&status, "VmSwap:")));
+        set(Metric::PeakRss, unless_exited(size(&status, "VmHWM:")));
+        set(Metric::Descriptors, unless_exited(descriptors));
+        set(
+            Metric::DescriptorLimit,
+            unless_exited(number(&limits, "Max open files")),
+        );
+        set(Metric::ReadBytes, unless_exited(number(&io, "read_bytes:")));
+        set(
+            Metric::WriteBytes,
+            unless_exited(number(&io, "write_bytes:")),
+        );
+        set(
+            Metric::CancelledWriteBytes,
+            unless_exited(number(&io, "cancelled_write_bytes:")),
+        );
+        set(Metric::HostAvailable, size(&meminfo, "MemAvailable:"));
+        set(Metric::HostOomKills, number(&vmstat, "oom_kill "));
+
+        Readings {
+            start_ticks: from_stat(|stat| stat.start_ticks),
+            name: match &stat {
+                Ok(stat) => Reading::Value(stat.name.clone()),
+                Err(reason) => Reading::missing(*reason),
+            },
+            exe: match main_thread_exited {
+                true => Reading::missing(Reason::MainThreadExited),
+                false => exe,
+            },
+            values,
+        }
+    }
+
+    fn descriptors(&self) -> Reading<u64> {
+        if self.fd_size_counts {
+            return match rustix::fs::statat(&self.folder, "fd", AtFlags::empty()) {
+                Ok(stat) => Reading::Value(stat.st_size.cast_unsigned()),
+                Err(error) => Reading::missing(reason(error)),
+            };
+        }
+        let list = || -> Result<u64, Errno> {
+            let mut count = 0;
+            for entry in Dir::read_from(open_folder(&self.folder, "fd")?)? {
+                // Only counted. Where a descriptor points is never looked at.
+                if entry?.file_name().to_bytes()[0] != b'.' {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        };
+        match list() {
+            Ok(count) => Reading::Value(count),
+            Err(error) => Reading::missing(reason(error)),
+        }
+    }
+
+    fn exe(&self) -> Reading<Exe> {
+        let look = || -> Result<Exe, Errno> {
+            let path = rustix::fs::readlinkat(&self.folder, "exe", Vec::new())?;
+            // This follows the kernel's link to the program itself, even if
+            // the path now leads to another file.
+            let file = rustix::fs::statat(&self.folder, "exe", AtFlags::empty())?;
+            Ok(Exe {
+                path: text(path.as_bytes()),
+                device: file.st_dev,
+                inode: file.st_ino,
+            })
+        };
+        match look() {
+            Ok(exe) => Reading::Value(exe),
+            Err(error) => Reading::missing(reason(error)),
+        }
+    }
+
+    pub fn control_group(&self) -> Reading<String> {
+        match read(&self.folder, "cgroup") {
+            Ok(bytes) => {
+                let all = text(&bytes);
+                // Version 2 has one line that starts with "0::". Version 1 has
+                // one line per controller, which are kept as they are.
+                let unified = all.lines().find_map(|line| line.strip_prefix("0::"));
+                Reading::Value(match unified {
+                    Some(path) => path.to_string(),
+                    None => all.lines().collect::<Vec<_>>().join("; "),
+                })
+            }
+            Err(error) => Reading::missing(reason(error)),
+        }
+    }
+
+    /// Direct children, found through the parent PID of every process. That is
+    /// slow compared with a sample, so it has its own schedule.
+    pub fn children(&self) -> Reading<Vec<Child>> {
+        let entries = match Dir::read_from(&self.root) {
+            Ok(entries) => entries,
+            Err(error) => return Reading::missing(reason(error)),
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            // A process that ended since the listing is simply not there.
+            let Ok(bytes) = read(&self.root, &format!("{pid}/stat")) else {
+                continue;
+            };
+            if let Some(stat) = parse_stat(&bytes)
+                && stat.parent == self.pid
+            {
+                children.push(Child {
+                    pid,
+                    name: stat.name,
+                });
+            }
+        }
+        children.sort_by_key(|child| child.pid);
+        Reading::Value(children)
+    }
+
+    /// Asks once how the target ended. None means "not yet".
+    pub fn exit_cause(&self) -> Option<Exit> {
+        interpret_exit(pidfd_info(&self.pidfd))
+    }
+}
+
+/// A pidfd becomes readable when the whole process has exited.
+fn liveness(pidfd: &OwnedFd) -> Liveness {
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    let now = Timespec::try_from(Duration::ZERO).unwrap_or_default();
+    match poll(&mut fds, Some(&now)) {
+        Ok(_) => {
+            let events = fds[0].revents();
+            if events.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                Liveness::Unknown
+            } else if events.intersects(PollFlags::IN | PollFlags::HUP) {
+                Liveness::Exited
+            } else {
+                Liveness::Alive
+            }
+        }
+        // A signal arrived. Nothing was learned, so ask again.
+        Err(Errno::INTR) => liveness(pidfd),
+        Err(_) => Liveness::Unknown,
+    }
+}
+
+/// Facts about the system that the report needs.
+pub struct System {
+    pub boot_id: String,
+    pub kernel: String,
+    pub logical_cpus: u64,
+    pub ticks_per_second: u64,
+}
+
+impl System {
+    pub fn read() -> Result<System, String> {
+        let file = |path: &str| {
+            std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"))
+        };
+        let logical_cpus = file("/proc/stat")?
+            .split(|b| *b == b'\n')
+            .filter(|line| line.starts_with(b"cpu") && line.get(3).is_some_and(u8::is_ascii_digit))
+            .count() as u64;
+        Ok(System {
+            boot_id: boot_id()?,
+            kernel: text(rustix::system::uname().release().to_bytes()),
+            logical_cpus,
+            ticks_per_second: rustix::param::clock_ticks_per_second(),
+        })
+    }
+}
+
+fn boot_id() -> Result<String, String> {
+    let path = "/proc/sys/kernel/random/boot_id";
+    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    Ok(text(bytes.trim_ascii()))
+}
+
+/// Start time of this process, which identifies it in its reports.
+pub fn own_start_ticks() -> Result<u64, String> {
+    std::fs::read("/proc/self/stat")
+        .ok()
+        .and_then(|bytes| parse_stat(&bytes))
+        .map(|stat| stat.start_ticks)
+        .ok_or_else(|| "cannot read /proc/self/stat".into())
+}
+
+pub fn own_peak_memory() -> Reading<u64> {
+    let status = std::fs::read("/proc/self/status");
+    let status = status.map_err(|error| Errno::from_io_error(&error).unwrap_or(Errno::IO));
+    size(&status, "VmHWM:")
+}
+
+/// Whether a signal was ignored when this process started, as under `nohup`.
+pub fn is_ignored(signal: i32) -> bool {
+    std::fs::read("/proc/self/status").is_ok_and(|status| ignores(&status, signal))
+}
+
+fn ignores(status: &[u8], signal: i32) -> bool {
+    text(status)
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask >> (signal - 1) & 1 == 1)
+}
+
+/// Whether exactly this process is running now.
+pub fn is_running(pid: u32, start_ticks: u64, its_boot_id: &str) -> bool {
+    boot_id().is_ok_and(|now| now == its_boot_id)
+        && std::fs::read(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|bytes| parse_stat(&bytes))
+            .is_some_and(|stat| stat.start_ticks == start_ticks && stat.state != b'Z')
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    /// A folder of made-up files. The target's "process handle" is the reading
+    /// end of a pipe: it becomes readable, as a pidfd does, on `exit`.
+    pub struct Fake {
+        pub path: PathBuf,
+        exit: std::io::PipeWriter,
+    }
+
+    pub const STAT: &str = "42 (demo) S 1 42 42 0 -1 4194304 0 0 0 0 \
+        100 50 30 20 20 0 3 0 5000 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0";
+
+    impl Fake {
+        pub fn new(name: &str) -> (Fake, Target) {
+            let path = std::env::temp_dir().join(format!("pa-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            let folder = path.join("42");
+            fs::create_dir_all(folder.join("fd")).unwrap();
+            for fd in ["0", "1", "2"] {
+                fs::write(folder.join("fd").join(fd), "").unwrap();
+            }
+            let write = |file: &str, content: &str| fs::write(path.join(file), content).unwrap();
+            write("42/stat", STAT);
+            write(
+                "42/status",
+                "Name:\tdemo\nTgid:\t42\nVmHWM:\t    300 kB\nVmRSS:\t    200 kB\nVmSwap:\t      0 kB\n",
+            );
+            write(
+                "42/limits",
+                "Limit Soft Hard Units\nMax open files            1024                 4096                 files\n",
+            );
+            write(
+                "42/io",
+                "rchar: 9\nwchar: 9\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 1\n",
+            );
+            write("42/cgroup", "0::/system.slice/demo.service\n");
+            write("meminfo", "MemTotal: 10 kB\nMemAvailable:  7 kB\n");
+            write("vmstat", "oom_kill 2\n");
+            write("program", "");
+            symlink(path.join("program"), folder.join("exe")).unwrap();
+
+            let (handle, exit) = std::io::pipe().unwrap();
+            let root = open_folder(rustix::fs::CWD, path.to_str().unwrap()).unwrap();
+            let target = Target {
+                pid: 42,
+                start_ticks: 5000,
+                folder: open_folder(&root, "42").unwrap(),
+                root,
+                pidfd: handle.into(),
+                fd_size_counts: false,
+            };
+            (Fake { path, exit }, target)
+        }
+
+        /// Takes permission away, and proves that it is really gone. Root
+        /// ignores permissions, so this test would mean nothing as root.
+        pub fn deny(&self, file: &str) {
+            let path = self.path.join("42").join(file);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                fs::File::open(&path).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "this test needs an ordinary user"
+            );
+        }
+
+        pub fn allow(&self, file: &str) {
+            let path = self.path.join("42").join(file);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        pub fn write(&self, file: &str, content: &str) {
+            fs::write(self.path.join(file), content).unwrap();
+        }
+
+        pub fn exit(&mut self) {
+            self.exit.write_all(b"x").unwrap();
+        }
+    }
+
+    impl Target {
+        /// The writing end of a pipe without a reader reports only an error.
+        pub fn break_handle(&mut self) {
+            self.pidfd = std::io::pipe().unwrap().1.into();
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.allow("fd");
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn get(readings: &Readings, metric: Metric) -> &Reading<u64> {
+        &readings.values[metric as usize]
+    }
+
+    #[test]
+    fn every_metric_is_read_from_its_file() {
+        let (_fake, target) = Fake::new("all");
+        let readings = target.sample().unwrap();
+        let expected = [
+            (Metric::Cpu, 150),
+            (Metric::ChildrenCpu, 50),
+            (Metric::Rss, 200 * 1024),
+            (Metric::Swap, 0),
+            (Metric::PeakRss, 300 * 1024),
+            (Metric::Threads, 3),
+            (Metric::Descriptors, 3),
+            (Metric::DescriptorLimit, 1024),
+            (Metric::ReadBytes, 4096),
+            (Metric::WriteBytes, 8192),
+            (Metric::CancelledWriteBytes, 1),
+            (Metric::HostAvailable, 7 * 1024),
+            (Metric::HostOomKills, 2),
+        ];
+        assert_eq!(expected.len(), METRICS.len());
+        for (metric, value) in expected {
+            assert_eq!(get(&readings, metric), &Reading::Value(value), "{metric:?}");
+        }
+        assert_eq!(readings.start_ticks, Reading::Value(5000));
+        assert_eq!(readings.name, Reading::Value("demo".into()));
+        assert!(readings.exe.value().unwrap().path.ends_with("/program"));
+        assert_eq!(
+            target.control_group(),
+            Reading::Value("/system.slice/demo.service".into())
+        );
+    }
+
+    #[test]
+    fn missing_files_and_lines_keep_their_reason() {
+        let (fake, target) = Fake::new("reasons");
+        fake.deny("io");
+        fake.deny("fd");
+        fake.write("42/limits", "Max open files  many\n");
+        fake.write("vmstat", "pgfault 1\n");
+        fs::remove_file(fake.path.join("42/exe")).unwrap();
+        let readings = target.sample().unwrap();
+        let why = |metric| get(&readings, metric).reason();
+        assert_eq!(why(Metric::ReadBytes), Some(Reason::Denied));
+        // The kernel does not count descriptors here, and listing is denied.
+        assert_eq!(why(Metric::Descriptors), Some(Reason::Denied));
+        assert_eq!(why(Metric::DescriptorLimit), Some(Reason::Failed));
+        assert_eq!(why(Metric::HostOomKills), Some(Reason::Unsupported));
+        assert_eq!(why(Metric::Rss), None);
+        assert_eq!(readings.exe.reason(), Some(Reason::Unsupported));
+    }
+
+    #[test]
+    fn an_ended_main_thread_is_not_zero_memory() {
+        let (fake, target) = Fake::new("zombie");
+        fake.write("42/stat", &STAT.replace(") S ", ") Z "));
+        fake.write("42/status", "Name:\tdemo\nTgid:\t42\n");
+        let readings = target.sample().unwrap();
+        for metric in METRICS {
+            let expected = match metric {
+                Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => None,
+                Metric::HostAvailable | Metric::HostOomKills => None,
+                _ => Some(Reason::MainThreadExited),
+            };
+            assert_eq!(get(&readings, metric).reason(), expected, "{metric:?}");
+        }
+        assert_eq!(readings.exe.reason(), Some(Reason::MainThreadExited));
+
+        // Memory already given up, although `stat` was read a moment earlier.
+        fake.write("42/stat", STAT);
+        let readings = target.sample().unwrap();
+        let why = get(&readings, Metric::Descriptors).reason();
+        assert_eq!(why, Some(Reason::MainThreadExited));
+    }
+
+    #[test]
+    fn a_kernel_thread_has_no_memory_to_measure() {
+        let (fake, target) = Fake::new("kthread");
+        fake.write("42/stat", &STAT.replace("4194304", "2129984"));
+        fake.write("42/status", "Name:\tdemo\nTgid:\t42\n");
+        let readings = target.sample().unwrap();
+        let why = get(&readings, Metric::Rss).reason();
+        assert_eq!(why, Some(Reason::Unsupported));
+    }
+
+    #[test]
+    fn a_sample_is_discarded_if_the_target_is_gone_afterwards() {
+        let (mut fake, target) = Fake::new("gone");
+        assert!(target.sample().is_ok());
+        fake.exit();
+        // Every file is still readable.
+        assert!(read(&target.folder, "stat").is_ok());
+        assert_eq!(target.sample().unwrap_err(), Liveness::Exited);
+    }
+
+    #[test]
+    fn a_broken_handle_is_not_an_exit() {
+        let (_fake, mut target) = Fake::new("broken");
+        target.break_handle();
+        assert_eq!(target.sample().unwrap_err(), Liveness::Unknown);
+    }
+
+    #[test]
+    fn names_cannot_confuse_the_parser() {
+        let stat = parse_stat(STAT.replace("demo", "a) R 1 (b\n\x1b[2J)").as_bytes()).unwrap();
+        assert_eq!(
+            (stat.name.as_str(), stat.state),
+            ("a) R 1 (b\n\x1b[2J)", b'S')
+        );
+        assert_eq!((stat.parent, stat.start_ticks), (1, 5000));
+
+        let mut bytes = STAT.replace("demo", "a?b").into_bytes();
+        bytes[5] = 0xff;
+        assert_eq!(parse_stat(&bytes).unwrap().name, "a\\xffb");
+        assert_eq!(parse_stat(b"42 (demo) S 1"), None);
+        assert_eq!(parse_stat(b""), None);
+        assert_eq!(parse_stat(b") ("), None);
+    }
+
+    #[test]
+    fn the_kernels_answers_are_told_apart() {
+        use OpenError::*;
+        let alive = Ok(Liveness::Alive);
+        let thread = |owner| Some(Thread { owner });
+        let cases = [
+            (Ok(()), alive, Some(42), None),
+            (Err(Errno::NOENT), Err(Errno::SRCH), None, Some(Absent)),
+            (Err(Errno::NOENT), alive, None, Some(Hidden)),
+            (Err(Errno::PERM), alive, None, Some(Hidden)),
+            (Ok(()), Ok(Liveness::Exited), Some(42), Some(Exited)),
+            (Err(Errno::NOENT), Ok(Liveness::Exited), None, Some(Exited)),
+            (Ok(()), Err(Errno::NOENT), Some(7), thread(Some((7, None)))),
+            (Ok(()), Err(Errno::INVAL), Some(7), thread(Some((7, None)))),
+            (Err(Errno::NOENT), Err(Errno::NOENT), None, thread(None)),
+            // Answers that do not settle the question.
+            (
+                Err(Errno::NOENT),
+                Err(Errno::INVAL),
+                None,
+                Some(Inconclusive),
+            ),
+            (Ok(()), Err(Errno::INVAL), Some(42), Some(Inconclusive)),
+            (Ok(()), Err(Errno::MFILE), Some(42), Some(Inconclusive)),
+            (Err(Errno::MFILE), alive, None, Some(Inconclusive)),
+        ];
+        for (folder, pidfd, owner, expected) in cases {
+            let answer = classify(42, folder, pidfd, owner);
+            assert_eq!(answer, expected, "{folder:?} {pidfd:?} {owner:?}");
+        }
+        assert_eq!(
+            Inconclusive.message(42),
+            ["error: process 42 does not exist or is not accessible."]
+        );
+    }
+
+    #[test]
+    fn exit_information_is_used_only_if_marked_as_present() {
+        let info = |mask, exit_code, supported_mask| {
+            interpret_exit(Ok(PidfdInfo {
+                mask,
+                exit_code,
+                supported_mask,
+                ..PidfdInfo::default()
+            }))
+        };
+        assert_eq!(info(INFO_EXIT, 3 << 8, 0), Some(Exit::Code(3)));
+        assert_eq!(info(INFO_EXIT, 9, 0), Some(Exit::Signal(9)));
+        // 0x80 only says that memory was dumped.
+        assert_eq!(info(INFO_EXIT, 11 | 0x80, 0), Some(Exit::Signal(11)));
+
+        let missing = |reason| Some(Exit::Missing(reason));
+        assert_eq!(info(0, 0, 0), None);
+        assert_eq!(info(INFO_SUPPORTED_MASK, 0, INFO_EXIT), None);
+        assert_eq!(
+            info(INFO_SUPPORTED_MASK, 0, 7),
+            missing(NoExit::Unsupported)
+        );
+        assert_eq!(
+            interpret_exit(Err(Errno::NOTTY)),
+            missing(NoExit::Unsupported)
+        );
+        assert_eq!(interpret_exit(Err(Errno::PERM)), missing(NoExit::Denied));
+        assert_eq!(interpret_exit(Err(Errno::SRCH)), missing(NoExit::Failed));
+        // The layout must match the kernel's.
+        assert_eq!(size_of::<PidfdInfo>(), 80);
+        assert_eq!(std::mem::offset_of!(PidfdInfo, exit_code), 60);
+        assert_eq!(std::mem::offset_of!(PidfdInfo, supported_mask), 72);
+    }
+
+    #[test]
+    fn a_handle_that_is_no_pidfd_has_no_exit_information() {
+        let (_fake, target) = Fake::new("no-info");
+        let expected = Exit::Missing(NoExit::Unsupported);
+        assert_eq!(target.exit_cause(), Some(expected));
+    }
+
+    #[test]
+    fn older_control_groups_are_kept_as_they_are() {
+        let (fake, target) = Fake::new("cgroup");
+        fake.write("42/cgroup", "2:cpu:/a\n1:memory:/b\n");
+        assert_eq!(
+            target.control_group(),
+            Reading::Value("2:cpu:/a; 1:memory:/b".into())
+        );
+    }
+
+    #[test]
+    fn an_ignored_hangup_is_noticed() {
+        assert!(ignores(b"Name:\tx\nSigIgn:\t0000000000001001\n", 1));
+        assert!(!ignores(b"SigIgn:\t0000000000001000\n", 1));
+        assert!(!ignores(b"", 1));
+    }
+
+    /// Real processes from here on.
+    ///
+    /// This one has answered, so it is past its start, when the loader briefly
+    /// holds library files open.
+    fn settled_process() -> std::process::Child {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        let mut answer = [0];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut answer)
+            .unwrap();
+        child
+    }
+
+    #[test]
+    fn a_real_process_is_identified_and_read() {
+        let mut child = settled_process();
+        let target = Target::open(child.id()).unwrap();
+        let stat = fs::read(format!("/proc/{}/stat", child.id())).unwrap();
+        assert_eq!(target.start_ticks, parse_stat(&stat).unwrap().start_ticks);
+
+        let readings = target.sample().unwrap();
+        for metric in METRICS {
+            assert!(
+                get(&readings, metric).value().is_some(),
+                "{metric:?}: {:?}",
+                get(&readings, metric)
+            );
+        }
+        let listed = fs::read_dir(format!("/proc/{}/fd", child.id())).unwrap();
+        let listed = Reading::Value(listed.count() as u64);
+        assert_eq!(get(&readings, Metric::Descriptors), &listed);
+        // The fallback gives the same count.
+        let slow = Target {
+            fd_size_counts: false,
+            ..target
+        };
+        assert_eq!(slow.descriptors(), listed);
+
+        let exe = readings.exe.value().unwrap();
+        let link = fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
+        assert_eq!(Path::new(&exe.path), link);
+        assert_eq!(exe.inode, fs::metadata(link).unwrap().ino());
+
+        assert_eq!(slow.liveness(), Liveness::Alive);
+        child.kill().unwrap();
+        // Not collected yet, so every file is still there, showing zeros.
+        while slow.liveness() == Liveness::Alive {}
+        assert!(read(&slow.folder, "stat").is_ok());
+        assert_eq!(slow.sample().unwrap_err(), Liveness::Exited);
+        assert_eq!(Target::open(child.id()).unwrap_err(), OpenError::Exited);
+
+        child.wait().unwrap();
+        assert!(read(&slow.folder, "stat").is_err());
+        assert_eq!(Target::open(child.id()).unwrap_err(), OpenError::Absent);
+    }
+
+    #[test]
+    fn a_thread_id_names_its_process() {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                tell.send(rustix::thread::gettid()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            });
+            let thread = told.recv().unwrap().as_raw_pid() as u32;
+            let error = Target::open(thread).unwrap_err();
+            let name = fs::read(format!("/proc/{}/comm", std::process::id())).unwrap();
+            let name = text(name.trim_ascii_end());
+            let owner = std::process::id();
+            assert_eq!(
+                error,
+                OpenError::Thread {
+                    owner: Some((owner, Some(name.clone())))
+                }
+            );
+            assert_eq!(
+                error.message(thread),
+                [
+                    format!(
+                        "error: {thread} is a thread of process {owner} ({name}), not a process."
+                    ),
+                    format!("Run: process-analyzer {owner}")
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn running_children_are_found() {
+        let mut parent = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut output = std::io::BufReader::new(parent.stdout.take().unwrap());
+        std::io::BufRead::read_line(&mut output, &mut line).unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+
+        // The child may still be a copy of the shell at this point.
+        let target = Target::open(parent.id()).unwrap();
+        let children = target.children();
+        let children = children.value().unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].pid, pid);
+
+        rustix::process::kill_process(
+            Pid::from_raw(pid as i32).unwrap(),
+            rustix::process::Signal::KILL,
+        )
+        .unwrap();
+        parent.wait().unwrap();
+    }
+
+    #[test]
+    fn a_running_process_needs_all_three_identity_values() {
+        let boot = boot_id().unwrap();
+        let start = own_start_ticks().unwrap();
+        assert!(is_running(std::process::id(), start, &boot));
+        assert!(!is_running(std::process::id(), start + 1, &boot));
+        assert!(!is_running(std::process::id(), start, "another boot"));
+        assert!(own_peak_memory().value().is_some_and(|bytes| *bytes > 0));
+    }
+}

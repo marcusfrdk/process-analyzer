@@ -1,0 +1,792 @@
+//! What a recording contains and how it ends, with real processes.
+
+mod common;
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::*;
+use rustix::process::{Pid, Resource, Rlimit, Signal};
+use serde_json::{Value, json};
+
+const FAST: [&str; 2] = ["--interval", "100ms"];
+
+/// Waits until a recording has taken a few more samples.
+fn some_samples() {
+    std::thread::sleep(Duration::from_millis(450));
+}
+
+fn events<'a>(report: &'a Value, kind: &str) -> Vec<&'a Value> {
+    let events = report["events"].as_array().unwrap().iter();
+    events.filter(|event| event["kind"] == kind).collect()
+}
+
+fn total(report: &Value, metric: &str, figure: &str) -> f64 {
+    let figure = &report["totals"][metric][figure];
+    figure.get("value").unwrap_or(figure).as_f64().unwrap()
+}
+
+#[test]
+fn an_own_process_has_every_metric() {
+    let home = Home::new("own");
+    let target = Target::idle();
+    let recording = home.start(target.id(), &FAST);
+    let threads = fs::read_to_string(format!("/proc/{}/status", recording.id())).unwrap();
+    assert!(threads.contains("Threads:\t1\n"), "{threads}");
+    some_samples();
+    recording.stop().expect(0);
+
+    let report = home.report();
+    assert_eq!(report["coverage"]["level"], "full");
+    for (metric, coverage) in report["coverage"]["metrics"].as_object().unwrap() {
+        assert_eq!(
+            coverage,
+            &json!({"state": "available", "missing": {}}),
+            "{metric}"
+        );
+    }
+    // The three values that identify the target.
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    assert_eq!(report["target"]["pid"], target.id());
+    assert_eq!(report["target"]["start_ticks"], start_ticks(target.id()));
+    assert_eq!(report["target"]["boot_id"], boot_id.trim());
+    // The target is unharmed.
+    let state = fs::read_to_string(format!("/proc/{}/stat", target.id())).unwrap();
+    assert!(state.contains(") S "), "{state}");
+}
+
+#[test]
+fn a_foreign_process_is_partly_readable() {
+    let home = Home::new("foreign");
+    let ended = ended(home.run(&["1", "--duration", "2s", "--interval", "100ms"])).expect(0);
+    // Explained once, although every one of the 21 samples was denied.
+    assert_eq!(ended.err.matches("storage I/O").count(), 1, "{ended:?}");
+    assert_eq!(
+        ended.err.matches("permission denied").count(),
+        1,
+        "{ended:?}"
+    );
+    assert!(
+        ended
+            .out
+            .contains("Storage I/O   unavailable: permission denied")
+    );
+
+    let report = home.report();
+    assert_eq!(report["coverage"]["level"], "partial");
+    assert_eq!(report["target"]["exe"], json!({"missing": "denied"}));
+    for metric in ["read_bytes", "write_bytes", "cancelled_write_bytes"] {
+        let readings = recent(&report, metric);
+        assert!(readings.len() >= 15);
+        assert!(
+            readings
+                .iter()
+                .all(|reading| *reading == json!({"missing": "denied"}))
+        );
+    }
+    let rate = &report["totals"]["read_bytes_per_s"];
+    assert_eq!(
+        (&rate["n"], &rate["max"], &rate["mean"]),
+        (&json!(0), &Value::Null, &Value::Null)
+    );
+    assert!(recent(&report, "rss_bytes").iter().all(Value::is_u64));
+}
+
+#[test]
+fn a_busy_process_shows_more_cpu_than_an_idle_one() {
+    let mean = |name: &str, script: &str| {
+        let home = Home::new(name);
+        let target = Target::shell(script);
+        let pid = target.id().to_string();
+        ended(home.run(&[&pid, "--duration", "1s", "--interval", "200ms"])).expect(0);
+        total(&home.report(), "cpu_percent", "mean")
+    };
+    let busy = mean("busy", "echo ready; while :; do :; done");
+    let idle = mean("idle", "echo ready; read x");
+    assert!(busy > idle + 20.0, "busy {busy}, idle {idle}");
+}
+
+#[test]
+fn collected_children_count_only_where_they_should() {
+    let home = Home::new("collected");
+    let file = home.0.join("data");
+    // The child does the work: it writes 20 MiB to storage and uses the CPU.
+    let mut target = Target::shell(&format!(
+        "echo ready; read x; sh -c 'dd if=/dev/zero of={} bs=1M count=20 conv=fsync 2>/dev/null; \
+         i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done'; echo; read x",
+        file.display()
+    ));
+    let recording = home.start(target.id(), &FAST);
+    target.go_on();
+    let mut byte = [0];
+    target
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut byte)
+        .unwrap();
+    some_samples();
+    let ended = recording.stop().expect(0);
+
+    let report = home.report();
+    let child_ticks = report["children"]["collected_cpu"]["change"]
+        .as_u64()
+        .unwrap();
+    let own_ticks = report["totals"]["cpu_percent"]["change"].as_u64().unwrap();
+    assert!(
+        child_ticks > 10 && own_ticks * 4 < child_ticks,
+        "own {own_ticks}, child {child_ticks}"
+    );
+    let written = report["totals"]["write_bytes_per_s"]["change"]
+        .as_u64()
+        .unwrap();
+    assert!(written >= 20 << 20, "{written}");
+    assert!(
+        ended
+            .out
+            .contains("includes collected children, but not running ones")
+    );
+    assert!(ended.out.contains("collected children used"));
+}
+
+#[test]
+fn running_children_are_listed_apart() {
+    let home = Home::new("children");
+    let target = Target::shell("sleep 60 & echo $!; wait");
+    let recording = home.start(target.id(), &FAST);
+    let ended = recording.stop().expect(0);
+    let children = &home.report()["children"];
+    assert_eq!(children["running"]["last"]["value"], 1);
+    assert!(children["last_check_ms"].is_u64() && children["last_check_utc"].is_string());
+    let child = children["names"][0]["pid"].as_u64().unwrap();
+    assert!(
+        ended.out.contains("1 at the last check at +0:00:0"),
+        "{}",
+        ended.out
+    );
+    let child = Pid::from_raw(child as i32).unwrap();
+    rustix::process::kill_process(child, Signal::KILL).unwrap();
+}
+
+#[test]
+fn more_descriptors_than_the_soft_limit() {
+    let home = Home::new("descriptors");
+    let open: String = (3..10).map(|fd| format!(" {fd}</dev/null")).collect();
+    let target = Target::shell(&format!("exec{open}; ulimit -Sn 5; echo ready; read x"));
+    let recording = home.start(target.id(), &FAST);
+    let ended = recording.stop().expect(0);
+    let listed = fs::read_dir(format!("/proc/{}/fd", target.id()))
+        .unwrap()
+        .count() as u64;
+    let report = home.report();
+    assert!(listed >= 10);
+    assert_eq!(recent(&report, "descriptors")[0], listed);
+    assert_eq!(recent(&report, "descriptor_soft_limit")[0], 5);
+    let row = ended
+        .out
+        .lines()
+        .find(|line| line.starts_with("Descriptors"))
+        .unwrap();
+    assert_eq!(row, format!("Descriptors   {listed}   (soft limit 5)"));
+}
+
+#[test]
+fn an_exited_target_ends_the_recording_without_zeros() {
+    let home = Home::new("uncollected");
+    let mut target = Target::idle();
+    let recording = home.start(target.id(), &FAST);
+    some_samples();
+    let before = home.report();
+    // Nobody collects it, so its files stay readable and show zeros.
+    target.kill();
+    let ended = recording.end().expect(0);
+    let stat = fs::read_to_string(format!("/proc/{}/stat", target.id())).unwrap();
+    assert!(stat.contains(") Z "));
+
+    let report = home.report();
+    assert_eq!(report["stop"]["reason"], "target_exited");
+    assert_eq!(report["state"], "complete");
+    let rss = recent(&report, "rss_bytes");
+    assert!(
+        rss.len() >= 3 && rss.iter().all(|rss| rss.as_u64().unwrap() > 0),
+        "{rss:?}"
+    );
+    assert_eq!(report["samples"]["taken"], rss.len());
+    assert_eq!(report["recent"][0], before["recent"][0]);
+    assert!(ended.out.contains("Ended         target "), "{}", ended.out);
+}
+
+#[test]
+fn one_accepted_sample_is_enough_for_a_report() {
+    let home = Home::new("one-sample");
+    let mut target = Target::idle();
+    let recording = home.start(target.id(), &["--interval", "60s"]);
+    target.kill();
+    let ended = recording.end().expect(0);
+    let report = home.report();
+    assert_eq!(report["samples"]["taken"], 1);
+    assert_eq!(report["stop"]["reason"], "target_exited");
+    assert_eq!(report["state"], "complete");
+    let row = "CPU           not enough samples (1 taken; at least 2 needed)";
+    assert!(ended.out.contains(row), "{}", ended.out);
+}
+
+#[test]
+fn a_deleted_history_is_not_said_to_remain() {
+    let home = Home::new("deleted-history");
+    let target = Target::idle();
+    let recording = home.start(target.id(), &FAST);
+    fs::remove_dir_all(home.reports()).unwrap();
+    let ended = recording.stop().expect(1);
+    assert!(
+        ended.err.contains("No earlier version remains at /"),
+        "{ended:?}"
+    );
+    assert!(ended.out.starts_with("NOT SAVED: "));
+}
+
+#[test]
+fn a_target_that_exits_before_the_first_sample_leaves_nothing() {
+    let home = Home::new("too-early");
+    let mut target = Target::idle();
+    let hold = Hold::new(&home);
+    let recording = home.start_unchecked(target.id(), &[], hold.at(FIRST_SAMPLE));
+    let held = hold.reached();
+    // The place is reserved, but there is no report that anyone could see.
+    assert_eq!(home.files().len(), 1);
+    let list = ended(home.run(&["report", "list"])).expect(0);
+    assert_eq!(list.out, "There are no saved reports yet.\n");
+    target.kill();
+    // Being killed takes a moment, and until then a sample is still valid.
+    target.collect();
+    drop(held);
+    let ended = recording.end().expect(3);
+    assert!(
+        ended.err.contains("exited before the first sample"),
+        "{ended:?}"
+    );
+    assert!(home.files().is_empty());
+}
+
+#[test]
+fn a_stop_request_before_the_first_sample_leaves_nothing() {
+    for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
+        let home = Home::new(&format!("early-stop-{}", signal.as_raw()));
+        let target = Target::idle();
+        let hold = Hold::new(&home);
+        let recording = home.start_unchecked(target.id(), &[], hold.at(FIRST_SAMPLE));
+        let held = hold.reached();
+        // The place is reserved, but nothing that looks like a report exists.
+        assert_eq!(home.files().len(), 1);
+        let list = common::ended(home.run(&["report", "list"])).expect(0);
+        assert_eq!(list.out, "There are no saved reports yet.\n");
+        recording.signal(signal);
+        drop(held);
+        let ended = recording.end().expect(1);
+        assert!(
+            ended.err.contains("before the recording began") && ended.out.is_empty(),
+            "{ended:?}"
+        );
+        assert!(home.files().is_empty());
+    }
+}
+
+#[test]
+fn an_ended_main_thread_keeps_the_recording_going() {
+    let home = Home::new("main-thread");
+    let mut target = Target::python(
+        "import ctypes, sys, threading\n\
+         def work():\n\
+         \x20   sys.stdin.read(1)\n\
+         \x20   while True: pass\n\
+         threading.Thread(target=work).start()\n\
+         print('ready', flush=True)\n\
+         ctypes.CDLL(None).pthread_exit(None)",
+    );
+    let stat = format!("/proc/{}/stat", target.id());
+    wait_for("the main thread ends", || {
+        fs::read_to_string(&stat)
+            .unwrap()
+            .contains(") Z ")
+            .then_some(())
+    });
+    let recording = home.start(target.id(), &FAST);
+    target.go_on();
+    std::thread::sleep(Duration::from_millis(900));
+    let ended = recording.stop().expect(0);
+
+    let report = home.report();
+    assert_eq!(report["stop"]["reason"], "interrupt");
+    assert!(total(&report, "cpu_percent", "mean") > 20.0);
+    assert!(
+        recent(&report, "threads")
+            .iter()
+            .all(|threads| threads == 2)
+    );
+    for metric in [
+        "rss_bytes",
+        "swap_bytes",
+        "kernel_peak_rss_bytes",
+        "descriptors",
+        "read_bytes",
+    ] {
+        let readings = recent(&report, metric);
+        assert!(
+            readings
+                .iter()
+                .all(|reading| *reading == json!({"missing": "main_thread_exited"})),
+            "{metric}"
+        );
+    }
+    assert_eq!(
+        report["target"]["exe"],
+        json!({"missing": "main_thread_exited"})
+    );
+    assert!(
+        ended
+            .out
+            .contains("Memory (RSS)  unavailable: the main thread has ended")
+    );
+}
+
+#[test]
+fn programs_and_names_that_change() {
+    let home = Home::new("programs");
+    let mut target =
+        Target::shell("echo ready; read x; printf renamed > /proc/$$/comm; read x; exec sleep 60");
+    let recording = home.start(target.id(), &FAST);
+    some_samples();
+    target.go_on();
+    some_samples();
+    target.go_on();
+    some_samples();
+    let ended = recording.stop().expect(0);
+
+    let report = home.report();
+    let names = events(&report, "name_change");
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(
+        (&names[0]["from"], &names[0]["to"]),
+        (&json!("sh"), &json!("renamed"))
+    );
+    assert_eq!(names[0]["origin"], "same_executable");
+    let programs = events(&report, "program_change");
+    assert_eq!(programs.len(), 1, "{programs:?}");
+    assert!(programs[0]["to"].as_str().unwrap().starts_with("sleep ("));
+    assert_eq!(report["programs"].as_array().unwrap().len(), 2);
+    assert_eq!(report["target"]["name"], "sleep");
+    let flagged = report["timeline"].as_array().unwrap().iter();
+    assert_eq!(
+        flagged
+            .filter(|slot| slot["mixed_programs"] == true)
+            .count(),
+        1
+    );
+    assert!(
+        ended
+            .out
+            .contains("shown separately for each program (1 program change)")
+    );
+}
+
+#[test]
+fn replacing_a_program_on_disk_is_no_program_change() {
+    let home = Home::new("upgrade");
+    let program = home.0.join("program");
+    let real = fs::canonicalize("/bin/cat").unwrap();
+    copy_program(&real, &program);
+    let mut child = Command::new(&program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+    child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+    let target = Target(child);
+    let recording = home.start(target.id(), &FAST);
+    some_samples();
+    let update = home.0.join("update");
+    copy_program(&real, &update);
+    fs::rename(&update, &program).unwrap();
+    some_samples();
+    recording.stop().expect(0);
+    let report = home.report();
+    assert_eq!(report["events"], json!([]));
+    assert!(
+        report["target"]["exe"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/program (deleted)")
+    );
+}
+
+#[test]
+fn nohup_keeps_the_recording_going() {
+    let home = Home::new("nohup");
+    let target = Target::idle();
+    let mut command = Command::new("nohup");
+    home.prepare(&mut command);
+    command.arg(PROGRAM).arg(target.id().to_string()).args(FAST);
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    home.await_report();
+    signal(&child, Signal::HUP);
+    some_samples();
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "SIGHUP ended the recording"
+    );
+    signal(&child, Signal::INT);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(home.report()["stop"]["reason"], "interrupt");
+}
+
+#[test]
+fn the_first_ctrl_c_does_not_disturb_the_final_save() {
+    let home = Home::new("late-ctrl-c");
+    let target = Target::idle();
+    let hold = Hold::new(&home);
+    let args = ["--duration", "200ms", "--interval", "100ms"];
+    let recording = home.start_unchecked(target.id(), &args, hold.at(FINAL_SAVE));
+    let held = hold.reached();
+    recording.signal(Signal::INT);
+    std::thread::sleep(Duration::from_millis(100));
+    drop(held);
+    recording.end().expect(0);
+    let report = home.report();
+    assert_eq!(
+        (&report["stop"]["reason"], &report["state"]),
+        (&json!("duration"), &json!("complete"))
+    );
+}
+
+#[test]
+fn the_second_ctrl_c_ends_everything_at_once() {
+    let home = Home::new("forced");
+    let target = Target::idle();
+    let hold = Hold::new(&home);
+    let recording = home.start_unchecked(target.id(), &FAST, hold.at(FINAL_SAVE));
+    home.await_report();
+    let path = home.report_path().unwrap();
+    let checkpoint = fs::read(&path).unwrap();
+    recording.signal(Signal::INT);
+    let held = hold.reached();
+    // Shutdown has begun: the tool is about to save.
+    let pid = recording.id();
+    recording.signal(Signal::INT);
+    let ended = recording.end().expect(1);
+    drop(held);
+    assert!(
+        ended.out.is_empty() && !ended.err.contains("saved"),
+        "{ended:?}"
+    );
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(fs::read(&path).unwrap(), checkpoint);
+    let opened = common::ended(home.run(&["report", "last"])).expect(0);
+    assert!(
+        opened
+            .out
+            .contains("INTERRUPTED: this report is incomplete"),
+        "{}",
+        opened.out
+    );
+}
+
+#[test]
+fn a_killed_analyzer_leaves_an_interrupted_report() {
+    let home = Home::new("killed");
+    let target = Target::idle();
+    let recording = home.start(target.id(), &FAST);
+    let state = || {
+        let list = ended(home.run(&["report", "list"])).expect(0).out;
+        list.lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .last()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(state(), "recording");
+    let live = ended(home.run(&["report", "last"])).expect(0);
+    assert!(live.out.contains("still recording; last checkpoint"));
+    recording.signal(Signal::KILL);
+    recording.end();
+    assert_eq!(state(), "interrupted");
+    let gone = ended(home.run(&["report", "last"])).expect(0);
+    assert!(
+        gone.out.contains("INTERRUPTED") && gone.out.contains("Nothing after its last checkpoint")
+    );
+
+    // A running process with the same PID, but another start time or boot, is
+    // not the analyzer either.
+    let path = home.report_path().unwrap();
+    let mut report = read_json(&path);
+    report["analyzer"]["pid"] = target.id().into();
+    for (start, boot_id, expected) in [
+        (
+            start_ticks(target.id()),
+            report["analyzer"]["boot_id"].clone(),
+            "recording",
+        ),
+        (
+            start_ticks(target.id()) + 1,
+            report["analyzer"]["boot_id"].clone(),
+            "interrupted",
+        ),
+        (
+            start_ticks(target.id()),
+            json!("another boot"),
+            "interrupted",
+        ),
+    ] {
+        report["analyzer"]["start_ticks"] = start.into();
+        report["analyzer"]["boot_id"] = boot_id;
+        fs::write(&path, report.to_string()).unwrap();
+        assert_eq!(state(), expected);
+    }
+}
+
+#[test]
+fn a_replaced_report_is_left_alone() {
+    let home = Home::new("replaced");
+    let target = Target::idle();
+    let recording = home.start(target.id(), &FAST);
+    let path = home.report_path().unwrap();
+    let other = home.0.join("other");
+    fs::write(&other, "precious").unwrap();
+    fs::rename(&other, &path).unwrap();
+    let ended = recording.stop().expect(1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "precious");
+    assert!(ended.out.starts_with("NOT SAVED: "));
+    assert!(ended.err.contains("was left alone"));
+    let kept = ended
+        .err
+        .lines()
+        .last()
+        .unwrap()
+        .rsplit(' ')
+        .next()
+        .unwrap();
+    let opened = common::ended(home.run(&["report", kept])).expect(0);
+    assert!(opened.out.contains("stopped with Ctrl+C"));
+}
+
+#[test]
+fn private_details_of_the_target_are_never_stored() {
+    let home = Home::new("private");
+    let marker = "SECRETMARKER";
+    let file = home.0.join(format!("file-{marker}"));
+    fs::write(&file, marker).unwrap();
+    let script = format!("exec 9<'{}'; echo ready; read x", file.display());
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", &script, &format!("argument-{marker}")])
+        .env("VARIABLE", marker);
+    let target = Target::new(&mut command);
+    let cmdline = fs::read(format!("/proc/{}/cmdline", target.id())).unwrap();
+    assert!(String::from_utf8_lossy(&cmdline).contains(marker));
+    let ended = ended(home.run(&[
+        &target.id().to_string(),
+        "--duration",
+        "300ms",
+        "--interval",
+        "100ms",
+    ]))
+    .expect(0);
+    let text = fs::read_to_string(home.report_path().unwrap()).unwrap();
+    assert!(!text.contains(marker) && !ended.out.contains(marker) && !ended.err.contains(marker));
+}
+
+#[test]
+fn an_analyzer_error_still_saves_the_recording() {
+    let home = Home::new("analyzer-error");
+    let target = Target::idle();
+    let hold = Hold::new(&home);
+    let messages = home.0.join("messages");
+    let recording = home.start_unchecked(target.id(), &FAST, |command| {
+        hold.at(FINAL_SAVE)(command);
+        command.stderr(File::create(&messages).unwrap());
+    });
+    home.await_report();
+    let pid = Pid::from_child(recording.child());
+    let change = |current| {
+        let limit = Rlimit {
+            current: Some(current),
+            maximum: Some(4096),
+        };
+        rustix::process::prlimit(Some(pid), Resource::Nofile, limit).unwrap();
+    };
+    // poll(2) refuses to wait for more descriptors than the limit allows, so
+    // the tool can no longer wait for anything.
+    change(1);
+    let told = || fs::read_to_string(&messages).unwrap();
+    wait_for("the error", || {
+        told()
+            .contains("error: cannot wait for the next sample")
+            .then_some(())
+    });
+    change(4096);
+    drop(hold.reached());
+    let ended = recording.end().expect(1);
+    assert!(told().contains("Report saved: ") && ended.out.contains("process-analyzer failed"));
+    let report = home.report();
+    assert_eq!(report["stop"]["reason"], "analyzer_error");
+    assert_eq!(report["state"], "complete");
+}
+
+// ------------------------------------------------------------ the terminal
+
+/// A pseudo-terminal: the end that a terminal window holds, and the path of
+/// the end that programs use.
+fn terminal() -> (File, String) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let window = openpt(flags).unwrap();
+    grantpt(&window).unwrap();
+    unlockpt(&window).unwrap();
+    let path = ptsname(&window, Vec::new()).unwrap().into_string().unwrap();
+    (window.into(), path)
+}
+
+fn open_terminal(path: &str) -> File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = rustix::fs::OFlags::NOCTTY.bits().cast_signed();
+    File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(flags)
+        .open(path)
+        .unwrap()
+}
+
+#[test]
+fn the_status_line_needs_a_terminal() {
+    for (quiet, expected) in [(false, true), (true, false)] {
+        let home = Home::new(&format!("status-{quiet}"));
+        let target = Target::idle();
+        let (mut window, path) = terminal();
+        let mut args = vec!["--duration", "500ms", "--interval", "100ms"];
+        args.extend(quiet.then_some("--quiet"));
+        let recording = home.start_unchecked(target.id(), &args, |command| {
+            command.stderr(open_terminal(&path));
+        });
+        recording.end().expect(0);
+        // Everything was written already, so one read returns all of it.
+        let mut shown = vec![0; 1 << 16];
+        let length = window.read(&mut shown).unwrap();
+        let shown = String::from_utf8_lossy(&shown[..length]);
+        let updates = shown.matches("\r\x1b[2K0:00:00  gaps 0  CPU ").count();
+        assert_eq!(updates >= 3, expected, "{shown:?}");
+        assert_eq!(shown.contains("  descriptors "), expected);
+        assert!(shown.contains("Report saved: "), "{shown:?}");
+    }
+}
+
+#[test]
+fn a_closed_terminal_saves_the_recording() {
+    let home = Home::new("closed-terminal");
+    let target = Target::idle();
+    let (window, path) = terminal();
+    // `setsid --ctty` makes it the controlling terminal, as in a real window.
+    let mut command = Command::new("setsid");
+    home.prepare(&mut command);
+    command
+        .args(["--ctty", PROGRAM, &target.id().to_string()])
+        .args(FAST);
+    command
+        .stdin(open_terminal(&path))
+        .stdout(open_terminal(&path))
+        .stderr(open_terminal(&path));
+    let mut child = command.spawn().unwrap();
+    // Our own copies must not keep the terminal open.
+    drop(command);
+    home.await_report();
+    some_samples();
+    drop(window);
+    let status = wait_for("the analyzer ends", || child.try_wait().unwrap());
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    let report = home.report();
+    assert_eq!(
+        (&report["stop"]["reason"], &report["state"]),
+        (&json!("hangup"), &json!("complete"))
+    );
+}
+
+// ------------------------------------------------- the 30-second checkpoints
+
+/// These need real checkpoints, so they take a little over 30 seconds each.
+/// They run at the same time.
+fn until_checkpoint(home: &Home, failed_saves: u64) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        // A reader must never see anything but a complete report.
+        let report = home.report();
+        if report["samples"]["taken"].as_u64().unwrap() > 1 {
+            assert_eq!(report["failed_saves"], failed_saves);
+            return report;
+        }
+        assert!(Instant::now() < deadline, "no second checkpoint");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_checkpoint_follows_every_30_seconds() {
+    let home = Home::new("checkpoints");
+    let target = Target::idle();
+    let recording = home.start(target.id(), &["--interval", "500ms"]);
+    let first = home.report();
+    assert_eq!(first["samples"]["taken"], 1);
+    let second = until_checkpoint(&home, 0);
+    let at = second["duration_ms"].as_u64().unwrap();
+    assert!((30_000..31_000).contains(&at), "{at}");
+    let written = |report: &Value| report["analyzer"]["report_bytes_written"].as_u64().unwrap();
+    assert_eq!(written(&first), 0);
+    assert!(written(&second) > 0);
+    assert!(second["analyzer"]["cpu_ms"].as_f64().unwrap() > 0.0);
+    assert!(second["analyzer"]["peak_memory_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(second["analyzer"]["final_save_included"], false);
+
+    // Everything up to the last checkpoint survives a sudden death.
+    recording.signal(Signal::KILL);
+    recording.end();
+    let opened = ended(home.run(&["report", "last"])).expect(0);
+    assert!(opened.out.contains("INTERRUPTED"));
+    assert_eq!(home.report(), second);
+}
+
+#[test]
+fn a_failed_checkpoint_does_not_end_the_recording() {
+    let home = Home::new("failed-checkpoint");
+    let target = Target::idle();
+    let recording = home.start(target.id(), &FAST);
+    let first = home.report();
+    let folder = home.reports();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    std::thread::sleep(Duration::from_secs(31));
+    assert_eq!(home.report(), first, "the first checkpoint stays");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    let ended = recording.stop().expect(0);
+    assert_eq!(
+        ended.err.matches("warning: a checkpoint failed").count(),
+        1,
+        "{ended:?}"
+    );
+    let report = home.report();
+    assert_eq!(
+        (&report["failed_saves"], &report["state"]),
+        (&json!(1), &json!("complete"))
+    );
+    assert!(ended.out.contains("1 save failed"), "{}", ended.out);
+    assert!(report["samples"]["taken"].as_u64().unwrap() > 200);
+}
