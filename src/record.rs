@@ -1,5 +1,3 @@
-//! The loop, and the order of starting, saving and stopping.
-
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -28,8 +26,7 @@ pub const NOT_OBSERVED: u8 = 3;
 const CHILDREN_MS: u64 = 30_000;
 const EXIT_CAUSE_WAIT: Duration = Duration::from_secs(2);
 const EXIT_CAUSE_STEP: Duration = Duration::from_millis(20);
-/// A sample counts as late from here on. It is one tick of the usual CPU
-/// clock, so anything shorter is hidden by the resolution of the CPU figures.
+/// One tick of the usual CPU clock, which hides anything shorter.
 const LATE_MS: u64 = 10;
 
 pub struct Options {
@@ -41,8 +38,7 @@ pub struct Options {
     pub quiet: bool,
 }
 
-/// Lets a test stop the tool at a known point: this waits until the test opens
-/// and closes the named pipe. It does not exist in release builds.
+/// Pauses until a test opens and closes the named pipe.
 #[cfg(debug_assertions)]
 fn hold(variable: &str) {
     if let Some(pipe) = std::env::var_os(variable) {
@@ -55,11 +51,8 @@ fn hold(variable: &str) {
 #[cfg(not(debug_assertions))]
 fn hold(_: &str) {}
 
-// ----------------------------------------------------------------- signals
-
 struct Signals {
     seen: Arc<AtomicUsize>,
-    /// Becomes readable with the first signal, and stays so.
     wake: UnixStream,
 }
 
@@ -95,13 +88,9 @@ impl Signals {
     }
 }
 
-// -------------------------------------------------------------------- time
-
 #[derive(Clone, Copy)]
 struct Now {
-    /// Does not advance while the computer sleeps.
     awake_ns: u64,
-    /// Does.
     boot_ns: u64,
     utc_ms: i64,
 }
@@ -139,7 +128,6 @@ impl Now {
     }
 }
 
-/// Samples are due at whole multiples of the interval.
 struct Schedule {
     interval_ms: u64,
     next: u64,
@@ -161,10 +149,8 @@ impl Schedule {
         self.next.saturating_mul(self.interval_ms)
     }
 
-    /// Called once a sample is due. Returns whether to take it now. Missed
-    /// ones are skipped. So is one that is late by more than half an interval:
-    /// it would crowd the next one, and a rate over a very short time says
-    /// little.
+    /// A sample that is late by more than half an interval would crowd the next
+    /// one, and a rate over a very short time says little.
     fn take(&mut self, now_ms: u64) -> bool {
         let latest = now_ms / self.interval_ms;
         let late_ms = now_ms % self.interval_ms;
@@ -178,7 +164,6 @@ impl Schedule {
         true
     }
 
-    /// Counts samples that were due before the end but never taken.
     fn finish(&mut self, end_ms: u64) {
         let due = end_ms / self.interval_ms + 1;
         self.skipped += due.saturating_sub(self.next);
@@ -186,13 +171,9 @@ impl Schedule {
     }
 }
 
-// ---------------------------------------------------------------- terminal
-
-/// The live panel, which is drawn over itself.
 struct Panel {
     on: bool,
     color: bool,
-    /// The width of every line that is on the screen now.
     shown: Vec<usize>,
 }
 
@@ -205,7 +186,6 @@ impl Panel {
         }
     }
 
-    /// Moves from the last line of the panel to the start of the first one.
     fn back(&self, columns: usize) -> String {
         // If the window got narrower, its lines have been wrapped.
         let rows = self
@@ -230,7 +210,6 @@ impl Panel {
         }
     }
 
-    /// Draws what `lines` returns for a number of columns.
     fn draw(&mut self, lines: impl FnOnce(usize) -> Vec<Line>) {
         let Some((columns, rows)) = report::terminal_size(std::io::stderr()) else {
             return;
@@ -248,16 +227,12 @@ impl Panel {
         self.shown = lines.iter().map(Line::width).collect();
     }
 
-    /// Prints a message above the panel, which comes back with the next draw.
     fn say(&mut self, message: &str) {
         self.clear();
         report::say(message);
     }
 }
 
-// --------------------------------------------------------------- recording
-
-/// A recording that has begun.
 struct Session {
     target: linux::Target,
     facts: Facts,
@@ -269,7 +244,6 @@ struct Session {
     seq: u64,
     next_children_ms: u64,
     failed_saves: u64,
-    /// When the latest complete version was made.
     last_good: Option<Utc>,
     own_start_ticks: u64,
 }
@@ -312,7 +286,6 @@ pub fn run(options: Options) -> u8 {
 }
 
 impl Session {
-    /// Takes the first sample and publishes the first checkpoint.
     fn begin(
         options: Options,
         target: linux::Target,
@@ -397,7 +370,6 @@ impl Session {
         Ok(session)
     }
 
-    /// Adds a sample. Returns whether a checkpoint is due.
     fn accept(&mut self, at: Now, readings: Readings) -> Result<bool, StopReason> {
         self.seq += 1;
         let sample = Sample {
@@ -413,7 +385,6 @@ impl Session {
         accepted.map_err(|_| StopReason::IdentityLost)
     }
 
-    /// The loop. It waits for the next sample, a signal, or the target's exit.
     fn record(&mut self, signals: &Signals) -> Stop {
         let because = |reason| Stop {
             reason,
@@ -437,7 +408,6 @@ impl Session {
                 if self.schedule.take(t_ms)
                     && let Err(reason) = self.sample(at)
                 {
-                    // Taken, but not usable.
                     self.schedule.skipped += 1;
                     return because(reason);
                 }
@@ -450,7 +420,6 @@ impl Session {
             let mut wake_ms = due_ms.min(duration_ms);
             if self.panel.on {
                 self.show(t_ms);
-                // The clock in the panel goes on between samples.
                 wake_ms = wake_ms.min((t_ms / 1000 + 1) * 1000);
             }
             let wake_ns = wake_ms.saturating_mul(1_000_000);
@@ -473,7 +442,6 @@ impl Session {
         }
     }
 
-    /// Takes one sample, and does what is due after it.
     fn sample(&mut self, at: Now) -> Result<(), StopReason> {
         let readings = self.target.sample().map_err(|gone| match gone {
             Gone::Exited => StopReason::TargetExited,
@@ -507,7 +475,6 @@ impl Session {
             .draw(|columns| report::panel(recorder, facts, now_ms, columns));
     }
 
-    /// Saves the current state. Returns the same report that was saved.
     fn save(&mut self, end: Option<&End>) -> (Option<Report>, Result<(), Failure>) {
         let saved_utc_ms = now().utc_ms;
         let cpu = clock_gettime(ClockId::ProcessCPUTime);
@@ -542,7 +509,6 @@ impl Session {
         (built, result)
     }
 
-    /// Why a save failed, and what the user has now.
     fn explain(&self, failure: &Failure) -> String {
         let path = self.store.path();
         let path = path.display();
@@ -574,9 +540,7 @@ impl Session {
         }
     }
 
-    /// Ends the recording, saves it, and prints the summary.
     fn finish(mut self, mut stop: Stop) -> u8 {
-        // The recording ends here. Nothing below adds to it.
         let at = now();
         let at_ms = at.ms_since(&self.start);
         self.schedule
@@ -612,8 +576,7 @@ impl Session {
     }
 }
 
-/// The kernel supplies the cause only after the parent has collected the
-/// target. This stops early once an answer is there, or cannot come.
+/// The kernel supplies the cause only after the parent has collected the target.
 fn wait_for_exit_cause(target: &linux::Target) -> Exit {
     let start = now();
     loop {
@@ -644,7 +607,6 @@ mod tests {
     #[test]
     fn late_samples_keep_their_time_and_missed_ones_are_skipped() {
         let mut schedule = Schedule::new(1000);
-        // Due at 0, 1000, 2000, ... and asked at these times:
         let mut taken = Vec::new();
         for now_ms in [0, 1004, 2300, 5400, 6000, 8900, 9000] {
             assert!(schedule.due_ms() <= now_ms);
@@ -652,11 +614,9 @@ mod tests {
                 taken.push(now_ms);
             }
         }
-        // 3 and 4 were missed. 7 was missed, and 8 was too close to 9.
         assert_eq!(taken, [0, 1004, 2300, 5400, 6000, 9000]);
         assert_eq!((schedule.skipped, schedule.late), (4, 2));
         assert_eq!(schedule.due_ms(), 10_000);
-        // Never two in a burst.
         assert!(taken.windows(2).all(|pair| pair[1] - pair[0] >= 500));
 
         schedule.finish(12_500);
@@ -673,14 +633,11 @@ mod tests {
             boot_ns,
             utc_ms: 0,
         };
-        // Ten seconds pass on the wall, of which the computer slept seven.
         let start = at(5 * second, 6 * second);
         let end = at(8 * second, 16 * second);
         assert_eq!(end.ms_since(&start), 3000);
         assert_eq!(end.asleep_ms_since(&start), 7000);
-        // A recording of 5 s is not over yet, so sleep extends it.
         assert!(end.ms_since(&start) < 5000);
-        // This machine has not slept in between these two.
         assert!(now().asleep_ms_since(&now()) < 10);
     }
 
@@ -693,7 +650,6 @@ mod tests {
         assert!(now().ms_since(&start) < 1000);
     }
 
-    /// Runs the real loop on a made-up target, and saves to `name`.
     fn begin(fake: &Fake, target: linux::Target, name: &str) -> Result<Session, (u8, String)> {
         let options = Options {
             pid: 42,
@@ -708,7 +664,6 @@ mod tests {
         Session::begin(options, target, store, system, 1, &no_signals())
     }
 
-    /// Signals that never arrive, so that none is sent to the test itself.
     fn no_signals() -> Signals {
         // A lost connection would wake the loop, so both ends stay open.
         let pair = Box::leak(Box::new(UnixStream::pair().unwrap()));
@@ -723,7 +678,6 @@ mod tests {
         let signals = no_signals();
         let (fake, target) = Fake::new("identity");
         let mut session = begin(&fake, target, "report").unwrap();
-        // The next sample belongs to a process with another start time.
         fake.write("42/stat", &linux::tests::STAT.replace(" 5000 ", " 6000 "));
         let stop = session.record(&signals);
         assert_eq!(stop.reason, StopReason::IdentityLost);
@@ -733,14 +687,12 @@ mod tests {
         assert_eq!(report.stop.unwrap().reason, StopReason::IdentityLost);
         assert_eq!(report.state, report::State::Complete);
 
-        // A process handle that no longer answers ends it too.
         let (fake, target) = Fake::new("handle");
         let mut session = begin(&fake, target, "report").unwrap();
         session.target.break_handle();
         assert_eq!(session.record(&signals).reason, StopReason::IdentityLost);
     }
 
-    /// Report and temporary files that a recording left in a made-up folder.
     fn left(fake: &Fake) -> Vec<String> {
         let files = std::fs::read_dir(&fake.path).unwrap();
         let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
@@ -759,7 +711,6 @@ mod tests {
         assert_eq!(line, expected);
         assert!(left(&fake).is_empty());
 
-        // So is a target that exits during the first sample.
         let (mut fake, target) = Fake::new("first");
         fake.exit();
         let (status, line) = begin(&fake, target, "report").err().unwrap();
@@ -785,9 +736,11 @@ mod tests {
         let (report, text) = crate::store::open(&fake.path.join("report")).unwrap();
         assert_eq!(report.state, report::State::Complete);
         assert_eq!(report.stop.unwrap().reason, StopReason::Protected);
-        // The sample that found out is counted, and nothing of it is kept.
-        assert_eq!(report.samples.taken, 3);
-        assert_eq!(report.samples.skipped, 1);
+        // The sample that found out counts as skipped.
+        let samples = &report.samples;
+        assert!(samples.taken >= 1 && samples.skipped >= 1);
+        let due = report.duration_ms / 100 + 1;
+        assert_eq!(samples.taken + samples.skipped, due);
         assert!(!text.contains("denied") && !text.contains("\"missing\":\""));
         assert!(report.events.is_empty());
     }

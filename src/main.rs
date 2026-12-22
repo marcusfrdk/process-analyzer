@@ -1,5 +1,3 @@
-//! Commands, messages and exit status.
-
 #[cfg(not(target_os = "linux"))]
 compile_error!(
     "process-analyzer only supports Linux. It reads /proc and uses Linux process handles."
@@ -104,7 +102,6 @@ enum Command {
     },
 }
 
-/// Parses a whole number with a unit into milliseconds.
 fn parse_time(text: &str) -> Result<u64, String> {
     let digits = text.trim_end_matches(|c: char| !c.is_ascii_digit());
     let factor = match &text[digits.len()..] {
@@ -130,7 +127,6 @@ fn parse_interval(text: &str) -> Result<u64, String> {
     }
 }
 
-/// Parses the command line, including the rules that involve two options.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
     let cli = Cli::try_parse_from(args)?;
     let invalid = |kind, message: &str| Err(Cli::command().error(kind, message));

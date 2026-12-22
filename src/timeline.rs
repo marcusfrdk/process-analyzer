@@ -1,8 +1,3 @@
-//! Rates, slots, merging and recent samples.
-//!
-//! Everything arrives as data. This file never reads a file, a clock or global
-//! state, so every rule in it can be tested with a list of samples.
-
 use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
@@ -13,15 +8,13 @@ const EVENTS: usize = 1000;
 const PROGRAMS: usize = 32;
 const CHILD_NAMES: usize = 20;
 const CHECKPOINT_MS: u64 = 30_000;
-/// Two clocks are compared to notice sleep. Anything shorter is reading noise.
+/// Smaller differences between the two clocks are reading noise.
 const SHORTEST_SLEEP_MS: u64 = 10;
 
-/// Why a reading has no value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
-    /// Makes a process protected, so it is never recorded. Reports from before
-    /// that rule can contain it.
+    /// Never recorded now, but older reports contain it.
     Denied,
     Unsupported,
     Failed,
@@ -35,8 +28,6 @@ pub const REASONS: [Reason; 4] = [
     Reason::MainThreadExited,
 ];
 
-/// A value, or the reason why there is none. Saved as the plain value, or as
-/// `{"missing": "failed"}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Reading<T> {
@@ -71,7 +62,6 @@ impl<T> Reading<T> {
     }
 }
 
-/// Every numeric metric. The discriminant is its index in [`Values`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
     Cpu,
@@ -108,7 +98,6 @@ pub const METRICS: [Metric; 13] = [
 pub type Values = [Reading<u64>; METRICS.len()];
 
 impl Metric {
-    /// Name of the raw reading in the saved report.
     pub fn raw_name(self) -> &'static str {
         match self {
             Metric::Cpu => "cpu_ticks",
@@ -127,7 +116,6 @@ impl Metric {
         }
     }
 
-    /// Name of the summarized figure: a rate for counters.
     pub fn name(self) -> &'static str {
         match self {
             Metric::Cpu => "cpu_percent",
@@ -140,7 +128,6 @@ impl Metric {
         }
     }
 
-    /// The file that it is read from. Metrics from one file fail together.
     pub fn source(self) -> &'static str {
         match self {
             Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => "stat",
@@ -169,7 +156,6 @@ impl Metric {
         matches!(self, Metric::HostAvailable | Metric::HostOomKills)
     }
 
-    /// If the kernel refuses one of these, the process is protected.
     pub fn is_basic(self) -> bool {
         matches!(
             self,
@@ -185,8 +171,8 @@ impl Metric {
     }
 }
 
-/// An executable file. Device and inode identify it, because replacing the
-/// file on disk changes the path that the kernel shows but not the program.
+/// Identified by device and inode, because replacing the file on disk changes
+/// the path that the kernel shows but not the program.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Exe {
     pub path: String,
@@ -194,7 +180,6 @@ pub struct Exe {
     pub inode: u64,
 }
 
-/// What was read from the target and the host at one moment.
 #[derive(Clone, Debug)]
 pub struct Readings {
     pub start_ticks: Reading<u64>,
@@ -205,14 +190,11 @@ pub struct Readings {
 
 #[derive(Clone, Debug)]
 pub struct Sample {
-    /// Counts from 1. A jump means that a sample was lost after it was taken.
     pub seq: u64,
-    /// Time since the first sample, on a clock that stops during sleep.
+    /// On a clock that stops during sleep.
     pub t_ms: u64,
     pub utc_ms: i64,
-    /// Total sleep since the first sample.
     pub asleep_ms: u64,
-    /// Totals so far.
     pub skipped: u64,
     pub late: u64,
     pub readings: Readings,
@@ -232,9 +214,8 @@ pub struct Point {
     pub at_ms: u64,
 }
 
-/// Running figures for one metric. Two of them can be merged exactly, because
-/// the mean is kept as a weighted sum: a snapshot weighs 1, and a rate weighs
-/// the time it covers.
+/// The mean is kept as a weighted sum, so that merging is exact. A snapshot
+/// weighs 1, and a rate weighs the time it covers.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stat {
     pub n: u64,
@@ -243,7 +224,6 @@ pub struct Stat {
     pub min: Option<Point>,
     pub max: Option<Point>,
     weighted: f64,
-    /// For a rate this is the covered time in milliseconds.
     pub weight: f64,
     missing: [u64; REASONS.len()],
 }
@@ -267,7 +247,6 @@ impl Stat {
         self.missing[reason as usize] += 1;
     }
 
-    /// Adds figures that were collected later than these.
     fn merge(&mut self, later: &Stat) {
         self.n += later.n;
         self.first = self.first.or(later.first);
@@ -300,7 +279,6 @@ impl Stat {
     }
 }
 
-/// Part of the timeline. Its start is `index * width`.
 #[derive(Clone, Debug)]
 pub struct Slot {
     pub index: u64,
@@ -316,16 +294,12 @@ impl Slot {
     }
 }
 
-/// Everything known about one metric for the whole recording.
 #[derive(Clone, Debug, Default)]
 pub struct Track {
     pub total: Stat,
-    /// Readings that had a value. For a counter, `total.n` counts rates.
     pub readings: u64,
-    /// Sum of all upward steps of a counter, also across gaps.
     change: u64,
     latest: Option<u64>,
-    /// Where the next rate starts. Empty after a gap.
     rate_base: Option<(u64, u64)>,
     open_gap: Option<(Reason, u64)>,
     gaps: u64,
@@ -333,12 +307,10 @@ pub struct Track {
 }
 
 impl Track {
-    /// Total change of a counter. It needs two readings.
     pub fn change(&self) -> Option<u64> {
         (self.readings >= 2).then_some(self.change)
     }
 
-    /// Number and total length of gaps, counting one that is still open.
     pub fn gaps(&self, now_ms: u64) -> (u64, u64) {
         match self.open_gap {
             Some((_, start)) => (self.gaps + 1, self.gap_ms + now_ms.saturating_sub(start)),
@@ -347,19 +319,15 @@ impl Track {
     }
 }
 
-/// The kernel's own memory peak. It is only compared with values since it last
-/// fell, or since the program changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Peak {
     pub since_ms: u64,
     baseline: Option<u64>,
     pub latest: Option<u64>,
-    /// Why the last attempt gave no value.
     pub missing: Option<Reason>,
 }
 
 impl Peak {
-    /// Returns true if the peak went down.
     fn add(&mut self, value: u64, at_ms: u64) -> bool {
         let fell = self.latest.is_some_and(|latest| value < latest);
         if fell {
@@ -377,8 +345,7 @@ impl Peak {
         }
     }
 
-    /// A new program starts with a new peak. The latest value stays, so that a
-    /// fall at this moment is still noticed.
+    /// `latest` stays, so that a fall at this moment is still noticed.
     fn restart(&mut self, since_ms: u64) {
         self.since_ms = since_ms;
         self.baseline = None;
@@ -389,7 +356,6 @@ impl Peak {
     }
 }
 
-/// The time during which the target ran one program.
 #[derive(Clone, Debug)]
 pub struct Program {
     pub start_ms: u64,
@@ -454,7 +420,6 @@ impl Event {
     }
 }
 
-/// The latest events, and how many older ones of each kind were discarded.
 #[derive(Clone, Debug, Default)]
 pub struct EventLog {
     pub kept: VecDeque<Event>,
@@ -478,7 +443,6 @@ pub struct Child {
     pub name: String,
 }
 
-/// Direct children that were running at each check.
 #[derive(Clone, Debug, Default)]
 pub struct Children {
     pub count: Stat,
@@ -486,7 +450,6 @@ pub struct Children {
     pub names: Vec<Child>,
 }
 
-/// The sample belongs to a different process and was not used.
 #[derive(Debug, PartialEq)]
 pub struct IdentityLost;
 
@@ -503,7 +466,6 @@ pub struct Recorder {
     pub programs: VecDeque<Program>,
     pub programs_discarded: u64,
     pub children: Children,
-    /// Last known name and executable, and how often each could be read.
     pub name: Option<String>,
     pub exe: Option<Exe>,
     pub name_stat: Stat,
@@ -554,7 +516,6 @@ impl Recorder {
         &self.tracks[metric as usize]
     }
 
-    /// Adds a sample. Returns whether a checkpoint is due.
     pub fn sample(&mut self, sample: Sample) -> Result<bool, IdentityLost> {
         let Sample { t_ms, utc_ms, .. } = sample;
         let readings = sample.readings;
@@ -624,7 +585,6 @@ impl Recorder {
         }
     }
 
-    /// All events up to `now_ms`, including gaps that are still open.
     pub fn events(&self, now_ms: u64) -> EventLog {
         let mut log = self.events.clone();
         for metric in METRICS {
@@ -635,7 +595,6 @@ impl Recorder {
         log
     }
 
-    /// Notes a changed program or name. Returns true if the program changed.
     fn follow_program(&mut self, t_ms: u64, name: Reading<String>, exe: Reading<Exe>) -> bool {
         match &name {
             Reading::Value(_) => self.name_stat.add(0.0, t_ms, 1.0),
@@ -710,7 +669,6 @@ impl Recorder {
         changed
     }
 
-    /// Finds or creates the slot for a time, merging slots until it fits.
     fn slot_for(&mut self, t_ms: u64, utc_ms: i64) -> usize {
         while t_ms / self.width_ms >= self.slot_limit as u64 {
             self.width_ms *= 2;
@@ -746,7 +704,6 @@ impl Recorder {
         let track = &mut self.tracks[metric as usize];
         let stat = &mut self.slots[slot].stats[metric as usize];
 
-        // Every missing reading belongs to exactly one recorded gap.
         if let Some((reason, start_ms)) = track.open_gap
             && reading.reason() != Some(reason)
         {
@@ -800,8 +757,6 @@ impl Recorder {
         track.latest = Some(value);
     }
 
-    /// Memory is also kept for each program, because a new program starts with
-    /// new memory.
     fn add_memory(&mut self, metric: Metric, reading: &Reading<u64>, t_ms: u64) {
         let Some(program) = self.programs.back_mut() else {
             return;
@@ -860,7 +815,6 @@ pub mod tests {
         })
     }
 
-    /// A sample in which every metric reads 0, taken `t_ms` after the first.
     pub fn sample(seq: u64, t_ms: u64) -> Sample {
         Sample {
             seq,
@@ -882,7 +836,6 @@ pub mod tests {
         Recorder::new(7, 1000, 100)
     }
 
-    /// Records one metric at the given times.
     fn record(metric: Metric, readings: &[(u64, Reading<u64>)]) -> Recorder {
         let mut recorder = recorder();
         add(&mut recorder, metric, readings);
@@ -921,7 +874,6 @@ pub mod tests {
         let r = record(Metric::Cpu, &[(0, Value(1000)), (2000, Value(1150))]);
         assert_eq!(r.track(Metric::Cpu).total.mean(), Some(75.0));
         assert_eq!(r.track(Metric::Cpu).change(), Some(150));
-        // The first sample has no rate, and the second one owns it.
         assert_eq!(r.slots[0].stats[Metric::Cpu as usize].n, 0);
         let slot = &r.slots[1];
         assert_eq!((slot.index, slot.stats[0].weight), (2, 2000.0));
@@ -1072,7 +1024,6 @@ pub mod tests {
     fn f9_rates_merge_by_covered_time() {
         let mut r = recorder();
         r.slot_limit = 4;
-        // 1 s at 100% in slot 2, then 3 s at 0% that end in slot 3.
         r.width_ms = 2000;
         add(
             &mut r,
@@ -1081,7 +1032,6 @@ pub mod tests {
         );
         let cpu = |r: &Recorder, slot: usize| r.slots[slot].stats[Metric::Cpu as usize];
         assert_eq!(cpu(&r, 1).mean(), Some(100.0));
-        // A rate that crosses a border counts only in the later slot.
         assert_eq!((cpu(&r, 2).mean(), cpu(&r, 2).weight), (Some(0.0), 3000.0));
 
         add(&mut r, Metric::Cpu, &[(8000, Value(100))]);
@@ -1153,10 +1103,8 @@ pub mod tests {
 
     #[test]
     fn rates_continue_across_everything_but_failures() {
-        // Skipped: a sample is missing, but the totals still include that time.
         let mut skipped = sample(2, 2000);
         skipped.skipped = 1;
-        // Dropped: the sample was taken, but never arrived here.
         let dropped = sample(3, 2000);
         let mut program = sample(2, 2000);
         program.readings.exe = exe(2);
@@ -1193,12 +1141,12 @@ pub mod tests {
 
     #[test]
     fn programs_and_names_are_told_apart() {
-        let denied = || Reading::missing(Reason::Failed);
+        let unreadable = Reading::missing(Reason::Failed);
         let steps = [
             ("sh", exe(1)),
-            ("sh", exe(2)),       // another program with the same name
-            ("worker", exe(2)),   // the same program, renamed
-            ("helper", denied()), // cannot tell
+            ("sh", exe(2)),
+            ("worker", exe(2)),
+            ("helper", unreadable),
         ];
         let mut r = recorder();
         for (seq, (name, exe)) in (1..).zip(steps) {
@@ -1247,7 +1195,6 @@ pub mod tests {
             sample.readings.values[Metric::PeakRss as usize] = Value(rss);
             r.sample(sample).unwrap();
         }
-        // The kernel starts a new peak for a new program, and that is a fall.
         assert_eq!(events(&r)[1..], [Event::PeakReset { at_ms: 2000 }]);
         assert_eq!((r.peak.since_ms, r.peak.rose()), (2000, Some(true)));
         let figures: Vec<_> = r
@@ -1300,7 +1247,6 @@ pub mod tests {
     fn a_changed_reason_starts_another_gap() {
         let ended = Reading::missing(Reason::MainThreadExited);
         let r = record(Metric::Rss, &[(0, FAILED), (1000, ended)]);
-        // The second gap is still open, and lasts until the time asked for.
         let log = r.events(5000);
         assert_eq!(
             log.kept,
@@ -1325,7 +1271,6 @@ pub mod tests {
             due(&[0, 1000, 29_999, 30_001, 59_000, 60_000]),
             [true, false, false, true, false, true]
         );
-        // With a longer interval, every sample is followed by a checkpoint.
         assert_eq!(due(&[0, 45_000, 90_000]), [true, true, true]);
     }
 
@@ -1350,7 +1295,6 @@ pub mod tests {
             (PROGRAMS, 999_968)
         );
 
-        // Every event is either kept or counted as discarded, by kind.
         let mut all = log.discarded.clone();
         for event in &log.kept {
             *all.entry(event.kind().into()).or_default() += 1;

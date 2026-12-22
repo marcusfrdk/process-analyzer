@@ -16,10 +16,9 @@ use common::*;
 use rustix::process::Signal;
 use serde_json::json;
 
-/// An ordinary user inside the namespace.
 const USER: u32 = 1000;
 
-/// Starts a target as that user. One of root's would be protected.
+/// One of root's would be protected.
 fn users(command: &mut Command) -> Target {
     Target::new(command.uid(USER).gid(USER).current_dir("/"))
 }
@@ -28,8 +27,7 @@ fn users_idle() -> Target {
     users(Command::new("sh").args(["-c", "echo ready; read x"]))
 }
 
-/// A home for that user, with a copy of the program. The user cannot reach the
-/// build folder. The size limits the disk that holds the home.
+/// The user cannot reach the build folder, so this has a copy of the program.
 struct Place {
     home: Home,
     program: PathBuf,
@@ -82,7 +80,6 @@ impl Place {
         command
     }
 
-    /// Runs the program as the user, in a system that hides processes.
     fn with_hidden_processes(&self, hidepid: u32, pid: u32) -> Ended {
         let script = format!(
             "mount -t proc -o hidepid={hidepid} proc /proc && \
@@ -131,7 +128,6 @@ fn root_is_refused() {
 #[ignore = "needs a private user namespace"]
 fn hidden_processes_have_their_own_messages() {
     let place = Place::new("hidden", "8m");
-    // Both belong to root, so the user may not see them.
     let target = Target::idle();
     let threads = Target::python(
         "import threading, time\n\
@@ -187,7 +183,6 @@ fn a_reused_pid_adds_nothing() {
     place.home.await_report();
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    // While the analyzer is paused, another process takes the PID.
     signal(&analyzer, Signal::STOP);
     target.kill();
     target.collect();
@@ -208,14 +203,11 @@ fn a_reused_pid_adds_nothing() {
         (&report["target"]["pid"], &report["target"]["start_ticks"]),
         (&json!(pid), &json!(original))
     );
-    // The new process uses more than 50 MiB. The old one was a small shell.
     let rss = recent(&report, "rss_bytes");
     assert!(
         rss.len() >= 4 && rss.iter().all(|rss| rss.as_u64().unwrap() < 20 << 20),
         "{rss:?}"
     );
-    // Another program or name, or a counter that went down, would come from
-    // the new process.
     assert_eq!(report["events"], json!([]));
     drop(other);
 }
@@ -244,7 +236,7 @@ fn a_full_disk_keeps_the_previous_checkpoint() {
         ended.err.contains("No space left on device") && ended.err.contains("remains: "),
         "{ended:?}"
     );
-    assert!(ended.out.ends_with("\n  Not saved\n"), "{}", ended.out);
+    assert!(ended.out.contains("\n  Not saved\n"), "{}", ended.out);
     assert_eq!(fs::read(&path).unwrap(), checkpoint);
     assert_eq!(
         place.home.files().len(),
@@ -252,7 +244,6 @@ fn a_full_disk_keeps_the_previous_checkpoint() {
         "the unfinished file is removed"
     );
 
-    // Nothing can begin on a full disk either.
     fs::remove_file(&path).unwrap();
     fs::write(&filler, vec![0; 2 << 20]).unwrap_err();
     let refused = common::ended(

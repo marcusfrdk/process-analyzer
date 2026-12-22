@@ -1,4 +1,3 @@
-//! Helpers for tests that run the real program.
 #![allow(dead_code, reason = "each test file uses a different part")]
 
 use std::fs::{self, File};
@@ -13,7 +12,6 @@ use serde_json::Value;
 
 pub const PROGRAM: &str = env!("CARGO_BIN_EXE_pa");
 
-/// Waits for something that should happen soon, and fails if it does not.
 pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -29,7 +27,6 @@ pub fn signal(process: &Child, signal: Signal) {
     rustix::process::kill_process(Pid::from_child(process), signal).unwrap();
 }
 
-/// A private folder that also serves as the home folder.
 pub struct Home(pub PathBuf);
 
 impl Home {
@@ -45,7 +42,6 @@ impl Home {
         self.0.join(".local/share/process-analyzer/reports")
     }
 
-    /// All files in the history folder, including temporary ones.
     pub fn files(&self) -> Vec<String> {
         let Ok(files) = fs::read_dir(self.reports()) else {
             return Vec::new();
@@ -57,7 +53,6 @@ impl Home {
         names
     }
 
-    /// The only published report, or None if there is none yet.
     pub fn report_path(&self) -> Option<PathBuf> {
         let files = self.files();
         let mut reports = files.iter().filter(|name| name.ends_with(".json"));
@@ -89,7 +84,6 @@ impl Home {
         self.command().args(args).output().unwrap()
     }
 
-    /// Records in the background and returns once the first checkpoint exists.
     pub fn start(&self, pid: u32, args: &[&str]) -> Recording {
         let recording = self.start_unchecked(pid, args, |_| {});
         self.await_report();
@@ -132,7 +126,6 @@ pub fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-/// A running analyzer, which is killed if the test fails.
 pub struct Recording(Option<Child>);
 
 impl Recording {
@@ -148,7 +141,6 @@ impl Recording {
         signal(self.child(), which);
     }
 
-    /// Waits for the end, but not forever.
     pub fn end(mut self) -> Ended {
         let child = self.0.as_mut().unwrap();
         // Little enough output to fit into the pipes.
@@ -193,7 +185,6 @@ impl Ended {
         self.status.code().unwrap_or(-1)
     }
 
-    /// Checks the exit status, and shows all output if it is wrong.
     pub fn expect(self, code: i32) -> Self {
         assert_eq!(self.code(), code, "{self:#?}");
         self
@@ -208,11 +199,9 @@ pub fn ended(output: Output) -> Ended {
     }
 }
 
-/// A process to observe. It is killed and collected at the end of the test.
 pub struct Target(pub Child);
 
 impl Target {
-    /// Runs a program that prints a line once it is ready.
     pub fn new(command: &mut Command) -> Target {
         let mut child = command
             .stdin(Stdio::piped())
@@ -227,7 +216,6 @@ impl Target {
         Target(child)
     }
 
-    /// Runs a shell script, which has to print a line once it is ready.
     pub fn shell(script: &str) -> Target {
         Target::new(Command::new("sh").args(["-c", script]))
     }
@@ -236,7 +224,6 @@ impl Target {
         Target::new(Command::new("python3").args(["-c", script]))
     }
 
-    /// A process that does nothing.
     pub fn idle() -> Target {
         Target::shell("echo ready; read x")
     }
@@ -245,7 +232,6 @@ impl Target {
         self.0.id()
     }
 
-    /// Lets a script that waits with `read x` continue.
     pub fn go_on(&mut self) {
         self.0.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
     }
@@ -266,7 +252,6 @@ impl Drop for Target {
     }
 }
 
-/// Stops the analyzer at a known point. See `hold` in `record.rs`.
 pub struct Hold(PathBuf);
 
 pub const FIRST_SAMPLE: &str = "PROCESS_ANALYZER_HOLD_FIRST_SAMPLE";
@@ -285,7 +270,6 @@ impl Hold {
         }
     }
 
-    /// Returns once the analyzer waits there. Dropping the result releases it.
     pub fn reached(&self) -> File {
         wait_for("the analyzer reaches the hold", || {
             // This only succeeds while somebody has the other end open.
@@ -297,9 +281,9 @@ impl Hold {
     }
 }
 
-/// Copies a program that will be run. Another process does it, because a test
-/// that starts a program at the same moment would inherit a file that is open
-/// for writing here, and the kernel refuses to run such a file.
+/// Another process copies it, because a test that starts a program at the same
+/// moment would inherit a file that is open for writing here, and the kernel
+/// refuses to run such a file.
 pub fn copy_program(from: &Path, to: &Path) {
     assert!(
         Command::new("cp")
@@ -316,7 +300,6 @@ pub fn start_ticks(pid: u32) -> u64 {
     rest.split(' ').nth(19).unwrap().parse().unwrap()
 }
 
-/// All values that a metric had in the unmerged samples.
 pub fn recent(report: &Value, metric: &str) -> Vec<Value> {
     let samples = report["recent"].as_array().unwrap();
     samples

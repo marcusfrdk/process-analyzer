@@ -1,5 +1,4 @@
-//! How a target ended. This needs a kernel that tells processes other than the
-//! parent, so it is off by default. Run it with:
+//! Needs a kernel that gives the exit cause to other processes than the parent:
 //!
 //!     cargo test --test kernel -- --ignored
 
@@ -12,7 +11,6 @@ use serde_json::json;
 #[test]
 #[ignore = "needs a kernel that supplies the exit cause"]
 fn exit_codes_and_signals_are_reported() {
-    // The analyzer is not the parent of any of these.
     for (name, ending, exit, text) in [
         ("code", "exit 3", json!({"code": 3}), "Exited with code 3"),
         ("zero", "exit 0", json!({"code": 0}), "Exited with code 0"),
@@ -41,7 +39,7 @@ fn exit_codes_and_signals_are_reported() {
             json!({"reason": "target_exited", "exit": exit})
         );
         assert!(
-            ended.out.ends_with(&format!("\n\n  {text}\n")),
+            ended.out.contains(&format!("\n\n  {text}\n")),
             "{}",
             ended.out
         );

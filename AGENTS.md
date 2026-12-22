@@ -15,6 +15,7 @@ Process Analyzer is a Rust CLI for observing processes on Linux and macOS. Repor
 - **DRY.** Give each rule one authoritative implementation. Share calculations when their semantics match. Keep platform-specific logic separate when similar-looking metrics have different meanings.
 - **Chesterton's fence.** Before removing a check, workaround, dependency or test, understand why it exists. Consult history when the reason is unclear. Verify that the original failure is still prevented or explain why it no longer applies.
 - **No cargo cult.** Be able to explain what problem a pattern, dependency, optimization or lint suppression solves here. Check assumptions against documentation, tests or measurements. Existing usage elsewhere is insufficient justification.
+- **Comments.** Write one only when it says what the code cannot, such as a reason or a platform quirk. If a name needs explaining, rename it.
 
 ## Rust and measurement correctness
 

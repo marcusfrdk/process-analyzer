@@ -1,5 +1,3 @@
-//! Folders, atomic saves and lookup. The only code that touches report files.
-
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File};
 use std::io::{Read, Seek, Write};
@@ -14,7 +12,6 @@ use crate::linux;
 use crate::report::{Report, Utc};
 
 const FOLDER: &str = ".local/share/process-analyzer/reports";
-/// Far above any real report. It only stops an endless file.
 const LARGEST_REPORT: u64 = 64 * 1024 * 1024;
 
 pub fn home() -> Result<PathBuf, String> {
@@ -27,30 +24,22 @@ pub fn history_folder() -> Result<PathBuf, String> {
     Ok(home()?.join(FOLDER))
 }
 
-/// Why a save did not fully succeed, which decides what the user still has.
 #[derive(Debug)]
 pub enum Failure {
-    /// The report's path was not changed.
     NotWritten(String),
-    /// Another file is at the report's path. It was left alone, and the
-    /// finished report is here instead.
     Replaced { kept: PathBuf },
-    /// The new version is in place, but may not survive a power loss.
     NotSynced(String),
 }
 
-/// A file that this run created. It stays open, so that its inode number
-/// cannot be given to another file.
+/// Stays open, so that its inode number cannot be given to another file.
 struct Own {
     name: OsString,
     file: File,
 }
 
-/// The destination of one recording.
 pub struct Store {
     folder: OwnedFd,
     folder_path: PathBuf,
-    /// The name given with `--output`. In the history, the ID is the name.
     fixed_name: Option<OsString>,
     pub id: String,
     temp: Option<Own>,
@@ -61,7 +50,6 @@ pub struct Store {
 }
 
 impl Store {
-    /// Reserves a place in the history folder, which is created if needed.
     pub fn in_history() -> Result<Store, String> {
         let remedy = "Choose another place with --output FILE.";
         let folder = history_folder().map_err(|error| format!("{error}. {remedy}"))?;
@@ -79,7 +67,6 @@ impl Store {
             })
     }
 
-    /// Reserves a place for `--output`.
     pub fn at(path: &Path) -> Result<Store, String> {
         let path = std::path::absolute(path)
             .map_err(|error| format!("cannot use the --output path: {error}"))?;
@@ -118,7 +105,6 @@ impl Store {
         Ok(store)
     }
 
-    /// Where the report is, once it has been published.
     pub fn path(&self) -> PathBuf {
         let name = self.published.as_ref().map(|own| own.name.clone());
         let name = name.or(self.fixed_name.clone());
@@ -126,15 +112,12 @@ impl Store {
             .join(name.unwrap_or_else(|| format!("{}.json", self.id).into()))
     }
 
-    /// Where a complete version of this report is right now, if there is one.
     pub fn remaining(&self) -> Option<PathBuf> {
         let own = [&self.published, &self.kept].into_iter().flatten();
         let mut own = own.filter(|own| self.is_ours(own).is_ok_and(|ours| ours));
         own.next().map(|own| self.folder_path.join(&own.name))
     }
 
-    /// Saves one version. `render` gets the final ID, which can differ from
-    /// the wanted one if that name was taken.
     pub fn save(&mut self, mut render: impl FnMut(&str) -> String) -> Result<(), Failure> {
         if self.published.is_none() {
             self.publish_first(&mut render)?;
@@ -196,7 +179,6 @@ impl Store {
         let name = published.name.clone();
         let renamed = match self.is_ours(published) {
             Ok(true) => rustix::fs::renameat(&self.folder, &temp.name, &self.folder, &name),
-            // Deleted during the recording, so publish it again.
             Err(Errno::NOENT) => self.rename_to_new(&temp.name, &name),
             Ok(false) => Err(Errno::EXIST),
             Err(error) => Err(error),
@@ -215,8 +197,7 @@ impl Store {
         }
     }
 
-    /// Keeps a finished file that cannot take its place. A later one replaces
-    /// it, so that the path the user was told stays right and only one is left.
+    /// Reuses the earlier name, so that the path the user was told stays right.
     fn keep(&mut self, temp: Own) -> Failure {
         let earlier = self.kept.take();
         let earlier = earlier.filter(|kept| self.is_ours(kept).is_ok_and(|ours| ours));
@@ -235,7 +216,6 @@ impl Store {
         Failure::Replaced { kept }
     }
 
-    /// Whether the file at this name is still the one that this run created.
     fn is_ours(&self, own: &Own) -> Result<bool, Errno> {
         let now = rustix::fs::statat(&self.folder, &own.name, AtFlags::SYMLINK_NOFOLLOW)?;
         let ours = rustix::fs::fstat(&own.file)?;
@@ -268,7 +248,6 @@ impl Store {
         }
     }
 
-    /// Writes a complete, flushed file under a temporary name.
     fn write_temp(&mut self, content: &str) -> Result<Own, Failure> {
         let failed = |error: std::io::Error| Failure::NotWritten(error.to_string());
         let mut temp = match self.temp.take() {
@@ -309,8 +288,6 @@ impl Drop for Store {
     }
 }
 
-// ------------------------------------------------------------------- lookup
-
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     File::open(path)
@@ -322,7 +299,6 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Opens a report, together with the exact text of its file.
 pub fn open(path: &Path) -> Result<(Report, String), String> {
     let explain = |error| format!("cannot open {}: {error}", path.display());
     let bytes = read_file(path).map_err(explain)?;
@@ -331,7 +307,6 @@ pub fn open(path: &Path) -> Result<(Report, String), String> {
     Ok((report, text))
 }
 
-/// One line of the history.
 pub struct Entry {
     pub id: String,
     pub path: PathBuf,
@@ -339,7 +314,6 @@ pub struct Entry {
     pub report: Report,
 }
 
-/// The number at the end of an ID such as `20261221T194502Z-18432-2`.
 fn suffix(id: &str) -> u64 {
     let number = id.splitn(3, '-').nth(2);
     number.and_then(|number| number.parse().ok()).unwrap_or(1)
@@ -352,9 +326,6 @@ fn looks_like_an_id(name: &str) -> bool {
         && (bytes[8], bytes[15], bytes[16]) == (b'T', b'Z', b'-')
 }
 
-/// Reports in the history folder whose file name is the ID stored inside them,
-/// the latest first. Also returns what was wrong with files that look like
-/// reports but cannot be read.
 pub fn history(beginning: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
     let folder = history_folder()?;
     let files = match std::fs::read_dir(&folder) {
@@ -377,7 +348,6 @@ pub fn history(beginning: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
         // thousands makes this slow.
         match open(&path) {
             Ok((mut report, _)) if report.id == id => {
-                // The bulk of a report is not needed for a list.
                 report.timeline = Vec::new();
                 report.recent = Vec::new();
                 report.events = Vec::new();
@@ -402,7 +372,6 @@ pub fn history(beginning: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
     Ok((entries, problems))
 }
 
-/// Finds the report that a user means: a path, `last`, or the beginning of an ID.
 pub fn find(wanted: &OsStr) -> Result<PathBuf, String> {
     let text = wanted.to_string_lossy();
     if text.contains('/') || text.ends_with(".json") {
@@ -439,7 +408,6 @@ pub fn find(wanted: &OsStr) -> Result<PathBuf, String> {
     }
 }
 
-/// Whether the process that writes a report is running now.
 pub fn is_live(report: &Report) -> bool {
     let writer = &report.analyzer;
     linux::is_running(writer.pid, writer.start_ticks, &writer.boot_id)
@@ -477,7 +445,6 @@ mod tests {
             fs::read_to_string(self.0.join(name)).unwrap()
         }
 
-        /// A store with the naming rules of the history folder.
         fn history(&self, id: &str) -> Store {
             let mut store = Store::reserve(self.0.clone(), None).unwrap();
             store.id = id.into();
@@ -532,7 +499,6 @@ mod tests {
         assert!(Store::at(&path).err().unwrap().contains("already exists"));
         fs::remove_file(&path).unwrap();
 
-        // The file appears after the place was reserved.
         let mut store = Store::at(&path).unwrap();
         fs::write(&path, "other").unwrap();
         let failure = store.save(text("1")).unwrap_err();
@@ -559,7 +525,6 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // The path that the user was told first is still right.
         assert_eq!(store.remaining().as_ref(), Some(&paths[0]));
         assert!(paths.iter().all(|path| *path == paths[0]));
         drop(store);
@@ -612,7 +577,6 @@ mod tests {
         store.break_sync();
         assert!(matches!(store.save(text("2")), Err(Failure::NotSynced(_))));
         assert_eq!(folder.read("a.json"), "a 2");
-        // The new version counts as ours.
         assert!(matches!(store.save(text("3")), Err(Failure::NotSynced(_))));
         assert_eq!(folder.read("a.json"), "a 3");
     }

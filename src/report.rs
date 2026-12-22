@@ -1,5 +1,3 @@
-//! The saved format, the live panel and the summary.
-
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
@@ -17,9 +15,6 @@ use crate::timeline::{
 
 pub const SCHEMA_VERSION: u64 = 1;
 
-// ---------------------------------------------------------------- the format
-
-/// UTC in milliseconds, saved as `2026-12-21T19:45:02.000Z`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Utc(pub i64);
 
@@ -40,7 +35,6 @@ impl<'de> Deserialize<'de> for Utc {
 }
 
 impl Utc {
-    /// The part of a recording ID that comes from its start time.
     pub fn id(self, pid: u32) -> String {
         let time = Timestamp::from_millisecond(self.0).unwrap_or_default();
         format!("{}-{pid}", time.strftime("%Y%m%dT%H%M%SZ"))
@@ -53,8 +47,7 @@ impl Utc {
     }
 }
 
-/// A figure. Whole numbers are saved without a fraction, and others are
-/// rounded to three decimals, which is finer than any clock tick.
+/// Three decimals are finer than any clock tick.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(transparent)]
 pub struct Figure(pub f64);
@@ -97,13 +90,11 @@ pub enum StopReason {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stop {
     pub reason: StopReason,
-    /// Null unless the target exited.
     pub exit: Option<Exit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
-/// The process that writes the report, and what it used so far.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Analyzer {
     pub pid: u32,
@@ -139,7 +130,6 @@ pub struct System {
     pub kernel: String,
     pub logical_cpus: u64,
     pub ticks_per_second: u64,
-    /// Smallest step of `cpu_percent` at this interval. Not an accuracy.
     pub cpu_resolution_percent: Figure,
 }
 
@@ -207,10 +197,8 @@ pub struct Total {
     pub min: Option<At>,
     pub max: Option<At>,
     pub mean: Option<Figure>,
-    /// Only for rates: the time that they cover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered_ms: Option<u64>,
-    /// Only for counters: the total change, in the unit of the counter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<u64>,
     pub missing: BTreeMap<Reason, u64>,
@@ -218,8 +206,6 @@ pub struct Total {
     pub gaps: Gaps,
 }
 
-/// The kernel's own peak. `rose` only compares values since `since_ms`, the
-/// last time that it went down or that the program changed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KernelPeak {
     pub latest_bytes: Reading<u64>,
@@ -256,7 +242,6 @@ pub struct Children {
     pub last_check_ms: Option<u64>,
     pub last_check_utc: Option<Utc>,
     pub running: Total,
-    /// At most 20, from the latest check.
     pub names: Vec<Child>,
     pub collected_cpu: Total,
 }
@@ -268,7 +253,6 @@ pub struct Host {
     pub recent: Vec<Recent>,
 }
 
-/// The fields of [`Report::slot_fields`], in that order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlotFigures(
     pub u64,
@@ -321,17 +305,14 @@ pub struct Report {
     pub app_version: String,
     pub id: String,
     pub state: State,
-    /// Null while recording.
     pub stop: Option<Stop>,
     pub analyzer: Analyzer,
     pub target: Target,
     pub settings: Settings,
     pub system: System,
     pub started_utc: Utc,
-    /// Null while recording.
     pub ended_utc: Option<Utc>,
     pub saved_utc: Utc,
-    /// Recorded time without sleep.
     pub duration_ms: u64,
     pub asleep_ms: u64,
     pub failed_saves: u64,
@@ -340,7 +321,6 @@ pub struct Report {
     pub resolution: Resolution,
     pub totals: BTreeMap<Name, Total>,
     pub kernel_peak: KernelPeak,
-    /// The latest 32 programs that the target ran.
     pub programs: Vec<Program>,
     pub children: Children,
     pub host: Host,
@@ -348,25 +328,21 @@ pub struct Report {
     pub timeline: Vec<TimelineSlot>,
     pub recent: Vec<Recent>,
     pub events: Vec<Event>,
-    /// Older events and programs that were not kept, by kind.
     pub discarded: BTreeMap<String, u64>,
 }
 
-/// Everything in a report that does not come from the recorder.
 pub struct Facts {
     pub target: Target,
     pub settings: Settings,
     pub system: System,
 }
 
-/// How a recording ended.
 pub struct End {
     pub at_ms: u64,
     pub utc_ms: i64,
     pub stop: Stop,
 }
 
-/// The smallest step of a CPU percentage: one tick in one interval.
 pub fn cpu_resolution(ticks_per_second: u64, interval_ms: u64) -> Figure {
     Figure(100_000.0 / (ticks_per_second.max(1) * interval_ms.max(1)) as f64)
 }
@@ -608,16 +584,13 @@ fn coverage(recorder: &Recorder, target: &Target) -> Coverage {
     Coverage { metrics }
 }
 
-// ------------------------------------------------------------ safe printing
-
-/// Characters that could change what a reader sees: control characters, line
-/// separators, and characters that change the direction of text.
+/// Control characters, line separators, and characters that change the direction
+/// of text.
 fn is_deceptive(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-/// Makes one line of text harmless to print.
 pub fn escape(line: &str) -> String {
     let mut safe = String::with_capacity(line.len());
     for c in line.chars() {
@@ -630,9 +603,8 @@ pub fn escape(line: &str) -> String {
     safe
 }
 
-/// Does the same for valid JSON without changing the data. JSON strings cannot
-/// contain raw control characters below U+0020, so any that appear here are
-/// only space between values.
+/// JSON strings cannot contain raw control characters below U+0020, so any that
+/// appear here are only space between values.
 pub fn escape_json(json: &str) -> String {
     let mut safe = String::with_capacity(json.len());
     for c in json.chars() {
@@ -646,8 +618,7 @@ pub fn escape_json(json: &str) -> String {
     safe
 }
 
-/// Prints to standard output. A closed terminal or pipe is not an error here,
-/// because the report has already been saved.
+/// A closed terminal or pipe is no error, because the report is already saved.
 pub fn print_out(text: &str) {
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
@@ -662,16 +633,12 @@ pub fn print_error(line: &str) {
     let _ = writeln!(std::io::stderr(), "{}", escape(line));
 }
 
-/// Prints a message about what happened, as a sentence.
 pub fn say(message: &str) {
     let mut rest = message.chars();
     let first = rest.next().into_iter().flat_map(char::to_uppercase);
     print_error(&first.chain(rest).collect::<String>());
 }
 
-// --------------------------------------------------------- figures as text
-
-/// A plain number. One that is too small to show is not shown as zero.
 pub fn count(value: f64) -> String {
     if value > 0.0 && value < 0.05 {
         return "<0.1".into();
@@ -699,7 +666,6 @@ pub fn bytes(value: f64) -> String {
     let mut value = value;
     let mut unit = "B";
     for larger in ["KiB", "MiB", "GiB", "TiB"] {
-        // Three digits at most, so that every size fits its column.
         if value < 999.5 {
             break;
         }
@@ -721,7 +687,6 @@ fn rate(value: f64) -> String {
     }
 }
 
-/// A moment in the recording, such as `0:12:40`.
 pub fn clock(ms: u64) -> String {
     let s = ms / 1000;
     format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
@@ -745,11 +710,7 @@ fn plural(count: u64, one: &str, many: &str) -> String {
     }
 }
 
-// ------------------------------------------------- the panel and the summary
-
-/// Its label, where it comes from, and how a value is shown.
 type RowKind = (&'static str, Metric, fn(f64) -> String);
-/// The rows of the panel and the summary, in this order.
 const ROWS: [RowKind; 7] = [
     ("CPU", Metric::Cpu, percent),
     ("Memory", Metric::Rss, bytes),
@@ -759,11 +720,8 @@ const ROWS: [RowKind; 7] = [
     ("Read", Metric::ReadBytes, rate),
     ("Write", Metric::WriteBytes, rate),
 ];
-/// Columns for a label, and for each figure including the space before it.
 const COLUMN: usize = 11;
-/// Lines do not get longer than this, however wide the terminal is.
 const WIDEST: usize = 100;
-/// A chart narrower than this says nothing.
 const NARROWEST_CHART: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -775,7 +733,6 @@ enum Style {
     Alert,
 }
 
-/// One line to print, in parts that can look different.
 #[derive(Clone, Debug, Default)]
 pub struct Line(Vec<(Style, String)>);
 
@@ -788,7 +745,6 @@ impl Line {
         self.0.push((style, text.into()));
     }
 
-    /// The columns that this line takes in a terminal.
     pub fn width(&self) -> usize {
         self.0.iter().map(|(_, part)| columns(part)).sum()
     }
@@ -820,7 +776,6 @@ fn columns(text: &str) -> usize {
     text.chars().map(|c| 1 + usize::from(is_wide(c))).sum()
 }
 
-/// Cuts text that is too wide, and shows that it did.
 fn fit(text: &str, room: usize) -> String {
     if columns(text) <= room {
         return text.into();
@@ -835,7 +790,6 @@ fn fit(text: &str, room: usize) -> String {
     short + "…"
 }
 
-/// Columns and rows, if this is a terminal.
 pub fn terminal_size(stream: impl IsTerminal + AsFd) -> Option<(usize, usize)> {
     if !stream.is_terminal() {
         return None;
@@ -850,7 +804,6 @@ pub fn wants_color() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
-/// The target on the left, and times on the right if they fit there.
 fn header(label: Option<&str>, name: &str, pid: u32, right: String, width: usize) -> Vec<Line> {
     let pid = pid.to_string();
     let name = fit(&escape(name), width.saturating_sub(pid.len() + 1));
@@ -879,7 +832,6 @@ fn header(label: Option<&str>, name: &str, pid: u32, right: String, width: usize
 struct Row {
     label: &'static str,
     figures: Vec<String>,
-    /// The highest value of every slot, or nothing if there is no chart.
     slots: Vec<Option<f64>>,
     beside: Option<String>,
 }
@@ -897,8 +849,6 @@ impl Row {
         }
     }
 
-    /// Adds the chart, unless the value never changed. `slots` is how many
-    /// there are from the start until now, with or without a reading.
     fn chart(
         &mut self,
         range: Option<(f64, f64)>,
@@ -920,7 +870,6 @@ impl Row {
     }
 }
 
-/// Draws from zero to the highest value of the row.
 fn draw(slots: &[Option<f64>], columns: usize) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let highest = |slots: &[Option<f64>]| slots.iter().flatten().copied().reduce(f64::max);
@@ -939,7 +888,6 @@ fn draw(slots: &[Option<f64>], columns: usize) -> String {
 fn table(heads: &[&str], rows: &[Row], width: usize) -> Vec<Line> {
     let start = 2 + COLUMN * (1 + rows.first().map_or(0, |row| row.figures.len()));
     if start > width {
-        // Too narrow for columns.
         let mut lines = Vec::new();
         if !heads.is_empty() {
             lines.push(Line::new(Style::Dim, heads.join(" ")));
@@ -952,7 +900,6 @@ fn table(heads: &[&str], rows: &[Row], width: usize) -> Vec<Line> {
         return lines;
     }
 
-    // All charts have the same length, because they show the same time.
     let charted = rows.iter().filter(|row| !row.slots.is_empty());
     let beside = charted.filter_map(|row| Some(row.beside.as_ref()?.len() + 2));
     let whole = width.saturating_sub(start + 2);
@@ -993,7 +940,6 @@ fn soft_limit(limit: Option<f64>) -> String {
     format!("soft limit {}", limit.map_or("n/a".into(), count))
 }
 
-/// What the terminal shows while recording.
 pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) -> Vec<Line> {
     let width = columns.min(WIDEST);
     let latest = recorder.recent.back();
@@ -1038,7 +984,6 @@ pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) ->
     lines
 }
 
-/// Prints a summary to standard output, as it looks best there.
 pub fn print_summary(report: &Report, running: bool, saved: bool) {
     let size = terminal_size(std::io::stdout());
     let view = View {
@@ -1056,10 +1001,8 @@ pub fn print_summary(report: &Report, running: bool, saved: bool) {
     );
 }
 
-/// How a summary is shown.
 pub struct View {
     pub tz: TimeZone,
-    /// Whether the process that writes the report is running.
     pub running: bool,
     pub saved: bool,
     pub columns: usize,
@@ -1142,8 +1085,6 @@ impl Report {
         lines
     }
 
-    /// One short line for everything that a reader has to know besides the
-    /// figures. Usually there is none.
     fn notes(&self, view: &View) -> Vec<(Style, String)> {
         let mut notes = Vec::new();
         let mut alert = |text: String| notes.push((Style::Alert, text));
@@ -1223,8 +1164,6 @@ impl Report {
         notes
     }
 
-    /// The kernel's memory peak, if it rose during the recording and looks
-    /// higher than every sample.
     fn hidden_peak(&self) -> Option<f64> {
         let peaks = self.programs.iter().map(|program| &program.kernel_peak);
         let rose = peaks.filter(|peak| peak.rose == Some(true));
@@ -1234,9 +1173,7 @@ impl Report {
         (peak > sampled && bytes(peak) != bytes(sampled)).then_some(peak)
     }
 
-    /// Gaps in metrics that could be read at some time. One that never could
-    /// has no figures at all. Metrics from one file fail together, so they
-    /// count once.
+    /// Metrics from one file fail together, so they count once.
     fn gaps(&self) -> Gaps {
         let mut seen = BTreeSet::new();
         let mut all = Gaps::default();
@@ -1339,7 +1276,6 @@ pub mod tests {
         print(&report.summary(&view()))
     }
 
-    /// The part of a summary below the figures.
     fn notes(report: &Report, view: &View) -> Vec<String> {
         let notes = report.notes(view);
         notes.into_iter().map(|(_, note)| note).collect()
@@ -1350,7 +1286,6 @@ pub mod tests {
         lines.find(|line| line.starts_with(label)).unwrap()
     }
 
-    /// Samples in which one metric is replaced.
     fn with(metric: Metric, readings: &[Reading<u64>]) -> Recorder {
         let mut recorder = recorder();
         for (seq, reading) in (1..).zip(readings) {
@@ -1533,7 +1468,6 @@ pub mod tests {
 
     #[test]
     fn a_report_with_refused_readings_still_opens() {
-        // Revision 3 of the design recorded a process without its storage I/O.
         let recorder = with(Metric::WriteBytes, &[FAILED, FAILED]);
         let json = build(&recorder, Some((StopReason::Duration, None))).to_json();
         let old = json
@@ -1572,8 +1506,6 @@ pub mod tests {
         }
         let mut report = build(&recorder, Some((StopReason::Duration, None)));
         report.settings.label = Some("a label".into());
-        // Swap never had a reading, a constant value has no chart, and neither
-        // a failed nor a first sample has a rate.
         let expected = "\
 a label  target 42                                       15 Jan 2027 08:00 · 3 s
 
@@ -1608,7 +1540,6 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let text = print(&panel(&recorder, &facts, 2_500, 77));
         assert!(text.lines().next().unwrap().ends_with(" 0:00:02 / 0:00:30"));
 
-        // A value that is missing now is not replaced by an earlier one.
         let missing = with(Metric::Rss, &[Reading::Value(1), FAILED]);
         let text = print(&panel(&missing, &facts, 1_000, 77));
         assert_eq!(row(&text, "Memory"), "Memory             n/a  █·");
@@ -1626,10 +1557,8 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         assert_eq!(chart.chars().count(), 60);
         assert_eq!(chart.chars().filter(|c| *c == '█').count(), 1);
         assert_eq!(chart.chars().nth(29), Some('█'));
-        // The step around a missing reading still has other readings.
         assert!(!chart.contains('·'));
         assert_eq!(draw(&slots, 600).chars().nth(450), Some('·'));
-        // It starts at zero, so half of the highest value is half as high.
         assert_eq!(draw(&[Some(50.0), Some(100.0), Some(0.0)], 60), "▅█▁");
         assert_eq!(draw(&[Some(0.0), None], 60), "▁·");
     }
@@ -1695,7 +1624,6 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             assert!(!panel(&recorder, &facts, 0, columns).is_empty());
         }
 
-        // A very long limit moves below its row, and no chart is lost.
         let limit = report.totals.get_mut("descriptor_soft_limit").unwrap();
         limit.last.as_mut().unwrap().value = Figure(1_073_741_816.0);
         let text = summary(&report);
@@ -1735,7 +1663,6 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let once = with(Metric::Rss, &[value.clone(), FAILED, value.clone()]);
         assert_eq!(notes(&build(&once, end), &view()), ["1 gap, 1 s in total"]);
 
-        // Three metrics from one file fail together, twice.
         let mut recorder = recorder();
         for seq in 1..=5 {
             let mut sample = sample(seq, (seq - 1) * 1000);
@@ -1755,7 +1682,6 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             ["2 gaps, 2 s in total"]
         );
 
-        // What never had a reading shows `n/a`, which says enough.
         let never = build(&with(Metric::Rss, &[FAILED, FAILED]), end);
         assert!(notes(&never, &view()).is_empty());
     }
@@ -1816,7 +1742,6 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         ] {
             assert_eq!(ended(reason, None), [note]);
         }
-        // Ordinary endings need no words.
         for reason in [
             StopReason::Duration,
             StopReason::Interrupt,
@@ -1866,7 +1791,6 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
                 "3 running children, not included",
             ]
         );
-        // A peak from before the recording, or one that was seen, says nothing.
         report.programs[0].kernel_peak.rose = Some(false);
         assert!(!summary(&report).contains("Memory reached"));
         report.programs[0].kernel_peak.rose = Some(true);
@@ -1932,7 +1856,6 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let safe = r"a\u{1b}[2J\nFAKE  row)\u{202e}\u{2066}\u{9b}b";
         assert_eq!(escape(hostile), safe);
 
-        // As in a report that somebody else edited.
         let mut report = build(&with(Metric::Rss, &[FAILED]), None);
         report.settings.label = Some(hostile.into());
         report.target.name = Reading::Value(hostile.into());
@@ -1940,7 +1863,6 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             pid: 1,
             name: hostile.into(),
         }];
-        // Wide enough to show both in full.
         let view = View {
             columns: 100,
             ..view()
@@ -1954,7 +1876,6 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         assert!(!json.trim_end().contains(is_deceptive));
         let same: Report = Report::parse(json.as_bytes()).unwrap();
         assert_eq!(same.settings.label.as_deref(), Some(hostile));
-        // Raw characters and space between values, as another program may write.
         let raw = "{\r\t\"label\":\"\u{202e}\u{9b}\"}";
         assert_eq!(escape_json(raw), "{  \"label\":\"\\u202e\\u009b\"}");
     }
