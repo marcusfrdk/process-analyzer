@@ -15,6 +15,14 @@ use serde_json::{Value, json};
 
 const FAST: [&str; 2] = ["--interval", "100ms"];
 const MIB: u64 = 1 << 20;
+const NOTHING_USED: &str = "
+  GPU                 0%         0%         0%
+  GPU memory           0          0          0
+";
+const NOT_KNOWN: &str = "
+  GPU                n/a        n/a        n/a
+  GPU memory         n/a        n/a        n/a
+";
 
 fn uid() -> u32 {
     rustix::process::getuid().as_raw()
@@ -84,11 +92,52 @@ fn a_program_without_a_card_has_no_reader() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(children(recording.id()).is_empty());
     let ended = recording.stop().expect(0);
-    assert!(!ended.out.contains("GPU"), "{}", ended.out);
-    let mut report = home.report();
-    let gpu = report.as_object_mut().unwrap().remove("gpu");
-    assert_eq!(gpu, Some(json!({"used": false})));
-    assert!(!report.to_string().contains("gpu"), "{report}");
+    assert!(ended.out.contains(NOTHING_USED), "{}", ended.out);
+    let report = home.report();
+    assert_eq!(report["gpu"], json!({"used": false}));
+    assert!(report["analyzer"].get("gpu_reader").is_none());
+    assert_eq!(values(&report, "gpu_percent"), [0]);
+}
+
+#[test]
+fn a_card_that_is_opened_later_is_noticed_soon() {
+    let home = Home::new("later");
+    let cards = Cards::new(&home);
+    let card = home.0.join("nvidia0");
+    let script = format!("echo ready; read x; exec 5<'{}'; read x", card.display());
+    let mut target = Target::shell(&script);
+    let behave = cards.behave("", target.id());
+    let recording = home.start_unchecked(target.id(), &FAST, behave);
+    home.await_report();
+    std::thread::sleep(Duration::from_millis(1300));
+    target.go_on();
+    std::thread::sleep(Duration::from_millis(2500));
+    recording.stop().expect(0);
+    let memory = readings(&home.report(), "gpu_memory_bytes");
+    let first = memory.iter().find(|(_, value)| *value != 0).unwrap().0;
+    assert!((1300..5000).contains(&first), "{memory:?}");
+    assert!(memory[0].1 == 0 && memory[1].1 == 0, "{memory:?}");
+}
+
+#[test]
+fn another_graphics_device_is_not_zero() {
+    let home = Home::new("other-device");
+    let cards = Cards::new(&home);
+    let device = home.0.join("dri/renderD128");
+    std::fs::create_dir(home.0.join("dri")).unwrap();
+    std::fs::write(&device, "").unwrap();
+    let script = format!("exec 5<'{}'; echo ready; read x", device.display());
+    let target = Target::shell(&script);
+    let behave = cards.behave("", target.id());
+    let recording = home.start_unchecked(target.id(), &FAST, behave);
+    home.await_report();
+    let ended = recording.stop().expect(0);
+    assert!(ended.out.contains(NOT_KNOWN), "{}", ended.out);
+    assert!(ended.out.contains("\n  GPU not readable\n"));
+    let report = home.report();
+    assert_eq!(report["gpu"]["used"], true);
+    let expected = json!({"missing": "unsupported"});
+    assert_eq!(readings(&report, "gpu_percent")[0].1, expected);
 }
 
 #[test]
@@ -106,7 +155,7 @@ fn two_cards_add_up_and_two_lists_do_not() {
 
     let expected = json!({
         "used": true,
-        "listed": true,
+        "answered": true,
         "driver": "1.2.3",
         "cards": [
             {"name": "Card 1", "memory_bytes": 1000 * MIB},
@@ -138,15 +187,17 @@ fn readings_are_a_second_apart() {
 }
 
 #[test]
-fn an_unknown_program_has_no_rows() {
-    let fake = Fake::start("unknown", "unknown, is late", |_| {});
-    let (report, ended) = fake.stop_after(3.5);
-    assert!(!ended.out.contains("GPU"), "{}", ended.out);
+fn a_program_that_the_driver_does_not_list_uses_nothing() {
+    let fake = Fake::start("unknown", "unknown", |_| {});
+    let (report, ended) = fake.stop_after(1.3);
+    // In a container, the driver hides its programs.
+    let namespace = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    let is_first = namespace.as_os_str() == "pid:[4026531836]";
+    let expected = if is_first { NOTHING_USED } else { NOT_KNOWN };
+    assert!(ended.out.contains(expected), "{}", ended.out);
+    assert_eq!(ended.out.contains("GPU not readable"), !is_first);
     assert_eq!(report["gpu"]["used"], true);
     assert_eq!(report["gpu"]["driver"], "1.2.3");
-    assert!(report["gpu"].get("listed").is_none());
-    let readings = readings(&report, "gpu_percent");
-    assert!(readings.iter().all(|(_, value)| *value == failed()));
 }
 
 #[test]
@@ -183,7 +234,7 @@ fn a_library_that_cannot_be_used_has_a_note_and_a_cause() {
             "{}",
             ended.out
         );
-        assert!(!ended.out.contains("GPU memory"));
+        assert!(ended.out.contains(NOT_KNOWN), "{}", ended.out);
         let problem = report["gpu"]["problem"].as_str().unwrap();
         assert!(problem.contains(cause), "{problem}");
         assert_eq!(report["state"], "complete");
@@ -419,7 +470,7 @@ fn real_card_readings_have_their_own_pace() {
     let count = total["n"].as_u64().unwrap();
     assert!((3..=4).contains(&count), "{total}");
     assert_eq!(total["missing"], json!({}));
-    assert_eq!(report["gpu"]["listed"], true);
+    assert_eq!(report["gpu"]["answered"], true);
     assert!(report["gpu"].get("problem").is_none());
     for card in report["gpu"]["cards"].as_array().unwrap() {
         assert!(card["name"].is_string() && card["memory_bytes"].is_u64());
@@ -434,13 +485,14 @@ fn real_card_opened_later_is_noticed() {
     let home = Home::new("real-later");
     let mut card = RealCard::new();
     let report = card.record(&home, &[], |card| {
-        wait(1.0);
+        wait(2.5);
         card.tell("open");
-        wait(33.0);
+        wait(4.0);
     });
-    let readings = readings(&report, "gpu_percent");
-    assert!(readings.first().unwrap().0 >= 30_000, "{readings:?}");
-    assert!(readings.iter().all(|(_, value)| value.is_u64()));
+    let memory = readings(&report, "gpu_memory_bytes");
+    let first = memory.iter().find(|(_, value)| *value != 0).unwrap().0;
+    assert!((2500..=5100).contains(&first), "{memory:?}");
+    assert!(memory.iter().all(|(_, value)| value.is_u64()));
 }
 
 #[test]

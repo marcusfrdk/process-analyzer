@@ -286,11 +286,11 @@ pub struct Card {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Gpu {
-    /// Whether the target had a card open at any check.
+    /// Whether the target ever had a graphics device open.
     pub used: Reading<bool>,
-    /// Whether the driver ever knew it as a program that uses a card.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub listed: bool,
+    /// Whether the driver ever gave a figure.
+    #[serde(default, alias = "listed", skip_serializing_if = "std::ops::Not::not")]
+    pub answered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -304,7 +304,7 @@ impl Default for Gpu {
     fn default() -> Self {
         Gpu {
             used: Reading::missing(Reason::Failed),
-            listed: false,
+            answered: false,
             driver: None,
             cards: Vec::new(),
             problem: None,
@@ -921,12 +921,6 @@ impl Step {
     }
 }
 
-fn rows(gpu: Option<&Gpu>) -> impl Iterator<Item = RowKind> {
-    let has_gpu = gpu.is_some_and(|gpu| gpu.listed);
-    let rows = ROWS.into_iter();
-    rows.filter(move |(_, metric, _)| has_gpu || !metric.is_gpu())
-}
-
 struct Row {
     label: &'static str,
     figures: Vec<String>,
@@ -1057,7 +1051,7 @@ pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) ->
         latest.values[metric as usize].value().map(|v| *v as f64)
     };
     let slots = recorder.slots.last().map_or(0, |slot| slot.index + 1);
-    let rows = rows(Some(&facts.gpu)).map(|(label, metric, show)| {
+    let rows = ROWS.map(|(label, metric, show)| {
         let stat = &recorder.track(metric).total;
         let mut row = Row::new(label, vec![value(metric).map(show)]);
         let found = recorder.slots.iter().map(|slot| {
@@ -1079,7 +1073,6 @@ pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) ->
         }
         row
     });
-    let rows: Vec<Row> = rows.collect();
 
     let mut time = clock(now_ms);
     if let Some(duration_ms) = facts.settings.duration_ms {
@@ -1148,7 +1141,7 @@ impl Report {
     pub fn summary(&self, view: &View) -> Vec<Line> {
         let width = view.columns.min(WIDEST);
         let slot_ms = self.resolution.slot_ms.max(1);
-        let rows = rows(self.gpu.as_ref()).map(|(label, metric, show)| {
+        let rows = ROWS.map(|(label, metric, show)| {
             let Some(total) = self.total(metric) else {
                 return Row::new(label, vec![None; 3]);
             };
@@ -1180,7 +1173,6 @@ impl Report {
             }
             row
         });
-        let rows: Vec<Row> = rows.collect();
 
         let started = self.started_utc.local(&view.tz, "%-d %b %Y %H:%M");
         let time = format!("{started} · {}", length(self.duration_ms));
@@ -1249,7 +1241,7 @@ impl Report {
             note(format!("{count}, {} in total", length(gaps.total_ms)));
         }
         let gpu = self.gpu.as_ref();
-        if gpu.is_some_and(|gpu| !gpu.listed && gpu.problem.is_some()) {
+        if gpu.is_some_and(|gpu| !gpu.answered && gpu.problem.is_some()) {
             note("GPU not readable".into());
         }
         let changes = self.events.iter().filter_map(|event| match event {
@@ -1663,6 +1655,8 @@ pub mod tests {
             set(Metric::Cpu, cpu);
             set(Metric::Descriptors, fds);
             set(Metric::DescriptorLimit, 1024);
+            set(Metric::Gpu, 0);
+            set(Metric::GpuMemory, 0);
             sample.readings.values[Metric::Swap as usize] = Reading::missing(Reason::Unsupported);
             recorder.sample(sample).unwrap();
         }
@@ -1679,6 +1673,8 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
   Descriptors          5          5          5  soft limit 1,024
   Read                 0          0          0
   Write                0          0          0
+  GPU                 0%         0%         0%
+  GPU memory           0          0          0
 ";
         assert_eq!(summary(&report), expected);
     }
@@ -1693,8 +1689,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let text = print(&panel(&recorder, &facts, 2_500, 77));
         let labels: Vec<_> = text.lines().skip(2).map(|line| &line[2..13]).collect();
         let labels: Vec<_> = labels.iter().map(|label| label.trim()).collect();
-        let expected: Vec<_> = rows(None).map(|(label, ..)| label).collect();
-        assert_eq!(labels, expected);
+        assert_eq!(labels, ROWS.map(|(label, ..)| label));
         assert!(text.lines().next().unwrap().starts_with("target 42 "));
         assert!(text.lines().next().unwrap().ends_with(" 0:00:02"));
         assert_eq!(row(&text, "Memory"), "Memory         4.0 MiB  ▃·█");
@@ -1734,25 +1729,17 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
     }
 
     #[test]
-    fn a_listed_program_has_two_more_rows() {
+    fn a_chart_step_without_a_due_reading_looks_like_the_one_before() {
         let recorder = with_gpu();
-        let mut facts = facts();
-        let mut report = build(&recorder, Some((StopReason::Duration, None)));
-        let before = summary(&report);
-        assert!(!before.contains("GPU"), "{before}");
-        assert!(!print(&panel(&recorder, &facts, 2_400, 77)).contains("GPU"));
-
-        facts.gpu.listed = true;
-        report.gpu = Some(facts.gpu.clone());
-        let after = summary(&report);
-        let rows = "  \
-GPU                75%       100%       100%  ·▅▅▅▅▅▅▅▅▅▅██████████····
+        let text = summary(&build(&recorder, Some((StopReason::Duration, None))));
+        let expected = "
+  GPU                75%       100%       100%  ·▅▅▅▅▅▅▅▅▅▅██████████····
   GPU memory     768 MiB    768 MiB    768 MiB
-";
-        let (start, end) = before.split_once("\n\n  1 gap").unwrap();
-        assert_eq!(after, format!("{start}\n{rows}\n  1 gap{end}"));
 
-        let text = print(&panel(&recorder, &facts, 2_400, 77));
+  1 gap, ";
+        assert!(text.contains(expected), "{text}");
+
+        let text = print(&panel(&recorder, &facts(), 2_400, 77));
         assert_eq!(row(&text, "GPU memory"), "GPU memory     768 MiB");
         let expected = "GPU                n/a  ·▅▅▅▅▅▅▅▅▅▅██████████····";
         assert_eq!(row(&text, "GPU  "), expected);
@@ -1761,21 +1748,21 @@ GPU                75%       100%       100%  ·▅▅▅▅▅▅▅▅▅▅�
     #[test]
     fn a_card_that_cannot_be_read_has_a_note() {
         let mut report = build(&recorder_with_one_sample(), None);
-        let gpu = |listed, problem: Option<&str>| {
+        let gpu = |answered, problem: Option<&str>| {
             Some(Gpu {
                 used: Reading::Value(true),
-                listed,
+                answered,
                 problem: problem.map(String::from),
                 ..Gpu::default()
             })
         };
         let note = String::from("GPU not readable");
-        for (listed, problem, expected) in [
+        for (answered, problem, expected) in [
             (false, None, false),
             (false, Some("why"), true),
             (true, Some("why"), false),
         ] {
-            report.gpu = gpu(listed, problem);
+            report.gpu = gpu(answered, problem);
             assert_eq!(notes(&report, &view()).contains(&note), expected);
         }
     }
@@ -1788,7 +1775,11 @@ GPU                75%       100%       100%  ·▅▅▅▅▅▅▅▅▅▅�
         assert!(!json.to_string().contains("gpu"));
         let opened = Report::parse(json.to_string().as_bytes()).unwrap();
         assert!(opened.gpu.is_none());
-        assert_eq!(summary(&opened), summary(&report));
+        let text = summary(&opened);
+        assert_eq!(text, summary(&report));
+        for label in ["GPU  ", "GPU memory"] {
+            assert!(row(&text, label).ends_with(" n/a        n/a        n/a"));
+        }
         assert_eq!(serde_json::to_value(&opened).unwrap(), json);
     }
 
@@ -1829,9 +1820,7 @@ GPU                75%       100%       100%  ·▅▅▅▅▅▅▅▅▅▅�
         }
         let mut facts = facts();
         facts.settings.label = Some("長い名前 ".repeat(30));
-        facts.gpu.listed = true;
         let mut report = build(&recorder, None);
-        report.gpu = Some(facts.gpu.clone());
         report.settings.label = facts.settings.label.clone();
         let mut charts = Vec::new();
         for columns in [40, 80, 200] {
@@ -1904,7 +1893,7 @@ GPU                75%       100%       100%  ·▅▅▅▅▅▅▅▅▅▅�
                 .lines()
                 .last()
                 .unwrap()
-                .starts_with("  Write")
+                .starts_with("  GPU memory")
         );
     }
 

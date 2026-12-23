@@ -21,7 +21,7 @@ use crate::timeline::{Reading, Reason};
 use nvml::{Code, Library};
 
 pub const READER: &str = "pa-gpu";
-const PERIOD_MS: u64 = 1000;
+pub const PERIOD_MS: u64 = 1000;
 /// Looking back for a shorter time gives empty answers for a busy program.
 const LOOK_BACK_US: u64 = 1_000_000;
 const START_LIMIT: Duration = Duration::from_secs(1);
@@ -33,6 +33,8 @@ const LONGEST_ANSWER: usize = 16 * 1024;
 const LATE: &str = "the GPU reader did not answer in time";
 const ENDED: &str = "the GPU reader ended early";
 const MALFORMED: &str = "the GPU reader sent a malformed answer";
+const HIDDEN: &str = "the driver hides its programs in a container";
+pub const OTHER: &str = "the program has a graphics device open that cannot be read";
 
 /// Use and memory.
 pub type Figures = [Reading<u64>; 2];
@@ -43,11 +45,29 @@ fn test_folder() -> Option<OsString> {
     cfg!(debug_assertions).then(folder).flatten()
 }
 
-pub fn is_card(path: &[u8]) -> bool {
-    let folder = test_folder().unwrap_or("/dev".into());
-    let number = path.strip_prefix(folder.as_bytes());
-    let number = number.and_then(|name| name.strip_prefix(b"/nvidia"));
-    number.is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
+/// What a program has open. An NVIDIA card often comes with one of the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Device {
+    None,
+    Other,
+    Nvidia,
+}
+
+impl Device {
+    pub fn from_path(path: &[u8]) -> Device {
+        let folder = test_folder().unwrap_or("/dev".into());
+        let Some(name) = path.strip_prefix(folder.as_bytes()) else {
+            return Device::None;
+        };
+        let is_number = |text: &[u8]| !text.is_empty() && text.iter().all(u8::is_ascii_digit);
+        if name.strip_prefix(b"/nvidia").is_some_and(is_number) {
+            Device::Nvidia
+        } else if name.starts_with(b"/dri/") || name == b"/kfd" {
+            Device::Other
+        } else {
+            Device::None
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,7 +83,6 @@ struct Hello {
 struct Answer {
     /// None if there is nothing to add to the recording.
     figures: Option<Figures>,
-    listed: bool,
     problem: Option<String>,
     own: Use,
 }
@@ -133,10 +152,9 @@ impl Reader {
             Ok(Some(answer)) => {
                 self.last_ms = Some(planned_ms);
                 self.own = Some(answer.own);
-                gpu.listed |= answer.listed;
-                // Without rows, an earlier problem would look like a lasting one.
-                let earlier = gpu.problem.take().filter(|_| gpu.listed);
-                gpu.problem = answer.problem.or(earlier);
+                let figures = answer.figures.iter().flatten();
+                gpu.answered |= figures.clone().any(|figure| figure.value().is_some());
+                gpu.problem = answer.problem.or(gpu.problem.take());
                 return answer.figures;
             }
             Err(Trouble::Late) => LATE.into(),
@@ -269,7 +287,8 @@ fn held(pid: u32, lists: &[Result<Vec<nvml::Process>, Code>; 2]) -> Result<Optio
 
 type Found = Result<Option<[Result<u64, Code>; 2]>, Code>;
 
-/// Adds up all cards. One missing figure makes the sum missing.
+/// Adds up all cards. One missing figure makes the sum missing. Returns None if
+/// no card knows the target.
 fn total(cards: &[Found]) -> (Option<Figures>, Option<Code>) {
     let mut sums: Option<[Result<u64, Code>; 2]> = None;
     for card in cards {
@@ -292,6 +311,13 @@ struct Source {
     handle: OwnedFd,
     library: Library,
     cards: Vec<(Result<nvml::Device, Code>, bool)>,
+    sees_every_program: bool,
+}
+
+/// In another PID namespace than the first one, the driver's lists are empty.
+fn is_first_pid_namespace() -> bool {
+    const FIRST: &str = "pid:[4026531836]";
+    std::fs::read_link("/proc/self/ns/pid").is_ok_and(|link| link.as_os_str() == FIRST)
 }
 
 impl Source {
@@ -328,6 +354,7 @@ impl Source {
             handle,
             library,
             cards: devices.into_iter().map(|device| (device, false)).collect(),
+            sees_every_program: is_first_pid_namespace(),
         };
         Ok((source, hello))
     }
@@ -356,15 +383,20 @@ impl Source {
         });
         let cards: Vec<Found> = cards.collect();
         let (figures, problem) = total(&cards);
+        let mut problem = problem.map(|code| self.library.describe(code));
+        let figures = figures.unwrap_or_else(|| {
+            if self.sees_every_program {
+                return [Reading::Value(0), Reading::Value(0)];
+            }
+            problem = Some(HIDDEN.into());
+            [(); 2].map(|()| Reading::missing(Reason::Unsupported))
+        });
 
         // Checked last, because the card may forget an exited program first.
         let is_alive = linux::liveness(&self.handle) == Liveness::Alive;
         Answer {
-            figures: figures.filter(|_| is_alive),
-            listed: is_alive && self.cards.iter().any(|(_, was_listed)| *was_listed),
-            problem: problem
-                .filter(|_| is_alive)
-                .map(|code| self.library.describe(code)),
+            figures: is_alive.then_some(figures),
+            problem: problem.filter(|_| is_alive),
             own: own_use(0),
         }
     }
@@ -633,7 +665,7 @@ mod nvml {
 mod tests {
     use super::*;
 
-    const FINE: &str = r#"{"figures":[30,{"missing":"failed"}],"listed":true,"problem":null,
+    const FINE: &str = r#"{"figures":[30,{"missing":"failed"}],"problem":null,
         "own":{"cpu_ms":1,"peak_memory_bytes":2,"report_bytes_written":0}}"#;
 
     fn answered(message: &[u8]) -> Result<Answer, String> {
@@ -660,8 +692,8 @@ mod tests {
             FINE.replace("30", "-1"),
             FINE.replace("30", "1.5"),
             FINE.replace("[30,", "["),
-            FINE.replace("\"listed\":true,", ""),
-            FINE.replace("listed", "Listed"),
+            FINE.replace("\"problem\":null,", "\"more\":1,"),
+            FINE.replace("figures", "Figures"),
             format!("{FINE}{FINE}"),
             padded(LONGEST_ANSWER + 1),
             "text".into(),
@@ -685,20 +717,23 @@ mod tests {
     }
 
     #[test]
-    fn only_a_card_counts() {
-        for card in ["/dev/nvidia0", "/dev/nvidia12"] {
-            assert!(is_card(card.as_bytes()), "{card}");
-        }
-        for other in [
-            "/dev/nvidia",
-            "/dev/nvidiactl",
-            "/dev/nvidia-uvm",
-            "/dev/nvidia0 (deleted)",
-            "/tmp/dev/nvidia0",
-            "/dev/null",
+    fn devices_are_told_apart() {
+        for (path, device) in [
+            ("/dev/nvidia0", Device::Nvidia),
+            ("/dev/nvidia12", Device::Nvidia),
+            ("/dev/dri/renderD128", Device::Other),
+            ("/dev/dri/card1", Device::Other),
+            ("/dev/kfd", Device::Other),
+            ("/dev/nvidia", Device::None),
+            ("/dev/nvidiactl", Device::None),
+            ("/dev/nvidia-uvm", Device::None),
+            ("/dev/nvidia0 (deleted)", Device::None),
+            ("/tmp/dev/nvidia0", Device::None),
+            ("/dev/null", Device::None),
         ] {
-            assert!(!is_card(other.as_bytes()), "{other}");
+            assert_eq!(Device::from_path(path.as_bytes()), device, "{path}");
         }
+        assert!(Device::Nvidia > Device::Other && Device::Other > Device::None);
     }
 
     fn list(programs: &[(u32, u64)]) -> Result<Vec<nvml::Process>, Code> {

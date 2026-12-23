@@ -9,7 +9,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use serde::{Deserialize, Serialize};
 
-use crate::gpu;
+use crate::gpu::Device;
 use crate::timeline::{Child, Exe, METRICS, Metric, Reading, Readings, Reason, Running, Values};
 
 /// From the kernel's `sched.h`.
@@ -520,18 +520,22 @@ impl Target {
         Reading::Value(children.into_iter().collect())
     }
 
-    pub fn has_card(&self) -> Reading<bool> {
-        let look = || -> Result<bool, Errno> {
+    pub fn graphics(&self) -> Reading<Device> {
+        let look = || -> Result<Device, Errno> {
+            let mut found = Device::None;
             let folder = open_folder(&self.folder, "fd")?;
             for entry in Dir::read_from(&folder)? {
                 match rustix::fs::readlinkat(&folder, entry?.file_name(), Vec::new()) {
-                    Ok(path) if gpu::is_card(path.as_bytes()) => return Ok(true),
+                    Ok(path) => found = found.max(Device::from_path(path.as_bytes())),
                     // Closed since, or one of the two dots.
-                    Ok(_) | Err(Errno::NOENT | Errno::INVAL) => {}
+                    Err(Errno::NOENT | Errno::INVAL) => {}
                     Err(error) => return Err(error),
                 }
+                if found == Device::Nvidia {
+                    break;
+                }
             }
-            Ok(false)
+            Ok(found)
         };
         match look() {
             Ok(found) => Reading::Value(found),
@@ -830,16 +834,20 @@ pub mod tests {
     }
 
     #[test]
-    fn an_open_card_is_found() {
+    fn an_open_graphics_device_is_found() {
         let (fake, target) = Fake::new("card");
-        assert_eq!(target.has_card(), Reading::Value(false));
+        assert_eq!(target.graphics(), Reading::Value(Device::None));
         let folder = fake.path.join("42/fd");
-        symlink("/dev/nvidiactl", folder.join("3")).unwrap();
-        assert_eq!(target.has_card(), Reading::Value(false));
-        symlink("/dev/nvidia1", folder.join("4")).unwrap();
-        assert_eq!(target.has_card(), Reading::Value(true));
+        for (fd, path, expected) in [
+            ("3", "/dev/nvidiactl", Device::None),
+            ("4", "/dev/dri/renderD128", Device::Other),
+            ("5", "/dev/nvidia1", Device::Nvidia),
+        ] {
+            symlink(path, folder.join(fd)).unwrap();
+            assert_eq!(target.graphics(), Reading::Value(expected));
+        }
         fake.deny("fd");
-        assert_eq!(target.has_card(), Reading::missing(Reason::Failed));
+        assert_eq!(target.graphics(), Reading::missing(Reason::Failed));
     }
 
     #[test]

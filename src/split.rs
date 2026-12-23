@@ -492,7 +492,6 @@ fn serve(socket: &OwnedFd, options: Options) -> u8 {
 mod tests {
     use super::*;
     use crate::linux::tests::Fake;
-    use crate::record::Check;
     use crate::record::tests::{no_signals, options, start};
     use crate::report::{Report, StopReason};
     use crate::timeline::Loss;
@@ -561,13 +560,6 @@ mod tests {
         assert_eq!(from(Some("1000"), None), None);
     }
 
-    fn check(target: &crate::linux::Target) -> Check {
-        Check {
-            children: target.children(),
-            card: target.has_card(),
-        }
-    }
-
     /// A first message, three samples and a closing message.
     fn script(fake: &mut Fake, target: &crate::linux::Target) -> Vec<Message> {
         let mut at: crate::record::Now = serde_json::from_value(serde_json::json!({
@@ -583,7 +575,8 @@ mod tests {
                 skipped: 0,
                 late: number - 1,
                 readings: target.sample().unwrap(),
-                check: (number == 1).then(|| check(target)),
+                children: (number == 1).then(|| target.children()),
+                graphics: (number == 1).then(|| target.graphics()),
                 collector: None,
             })));
             at = at.later(100);
@@ -598,7 +591,7 @@ mod tests {
             taken: 3,
             skipped: 1,
             dropped: 0,
-            check: Some(check(target)),
+            children: Some(target.children()),
             collector: None,
         })));
         messages

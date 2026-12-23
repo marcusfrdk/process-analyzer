@@ -671,7 +671,7 @@ fn shown(name: &str, size: (u16, u16), args: &[&str], change: fn(&mut Command)) 
     String::from_utf8(shown[..length].to_vec()).unwrap()
 }
 
-const ROWS: [&str; 7] = [
+const ROWS: [&str; 9] = [
     "CPU",
     "Memory",
     "Swap",
@@ -679,6 +679,8 @@ const ROWS: [&str; 7] = [
     "Descriptors",
     "Read",
     "Write",
+    "GPU ",
+    "GPU memory",
 ];
 
 #[test]
@@ -687,7 +689,8 @@ fn the_panel_is_drawn_in_place_and_removed() {
     let draws: Vec<_> = written.split_inclusive("\x1b[J").collect();
     assert!(draws.len() > 4, "{written:?}");
     let panel = screen(&draws[..3].concat(), 90);
-    assert_eq!(panel.len(), 9, "{panel:#?}");
+    assert_eq!(panel.len(), 12, "{panel:#?}");
+    assert_eq!(panel[11], "", "the cursor has its own line");
     assert!(panel[0].starts_with("my label  sh "), "{panel:#?}");
     assert!(panel[0].ends_with(" / 0:00:00"), "{panel:#?}");
     for (line, row) in panel[2..].iter().zip(ROWS) {
@@ -697,20 +700,20 @@ fn the_panel_is_drawn_in_place_and_removed() {
     let (before, path) = written.split_once("Saved /").unwrap();
     assert_eq!(path.matches('\n').count(), 1, "{path:?}");
     let end = summary_lines(before);
-    assert_eq!(end.len(), 11, "{end:#?}");
+    assert_eq!(end.len(), 13, "{end:#?}");
     assert!(end[0].starts_with("my label  sh ") && end[0].ends_with(" s"));
     for (line, row) in end[3..].iter().zip(ROWS) {
         assert!(line.trim_start().starts_with(row), "{end:#?}");
     }
-    assert_eq!(end[10], "");
+    assert_eq!(end[12], "");
 }
 
 #[test]
 fn a_low_terminal_shows_only_the_first_line() {
-    let written = shown("low", (90, 3), &[], |_| {});
+    let written = shown("low", (90, 11), &[], |_| {});
     let draws: Vec<_> = written.split_inclusive("\x1b[J").collect();
     let panel = screen(&draws[..3].concat(), 90);
-    assert_eq!(panel.len(), 1, "{panel:#?}");
+    assert_eq!(panel.len(), 2, "{panel:#?}");
     assert!(panel[0].starts_with("sh ") && panel[0].contains("0:00:00 / 0:00:00"));
 }
 
@@ -719,7 +722,7 @@ fn a_quiet_recording_has_no_panel() {
     let written = shown("quiet-terminal", (90, 30), &["--quiet"], |_| {});
     assert!(!written.contains("\x1b[K") && !written.contains("\x1b[J"));
     let (summary, _) = written.split_once("Saved /").unwrap();
-    assert_eq!(summary_lines(summary).len(), 11, "{summary:?}");
+    assert_eq!(summary_lines(summary).len(), 13, "{summary:?}");
 }
 
 #[test]
@@ -808,11 +811,14 @@ fn a_checkpoint_follows_every_30_seconds() {
 }
 
 #[test]
-fn a_card_that_is_opened_later_is_noticed() {
+fn a_card_is_noticed_even_if_the_number_of_descriptors_stays_the_same() {
     let home = Home::new("later-card");
     let cards = Cards::new(&home);
     let card = home.0.join("nvidia0");
-    let script = format!("echo ready; read x; exec 5<'{}'; read x", card.display());
+    let script = format!(
+        "exec 5</dev/null; echo ready; read x; exec 5<'{}'; read x",
+        card.display()
+    );
     let mut target = Target::shell(&script);
     let behave = cards.behave("", target.id());
     let recording = home.start_unchecked(target.id(), &["--interval", "500ms"], behave);
@@ -823,8 +829,9 @@ fn a_card_that_is_opened_later_is_noticed() {
     recording.stop().expect(0);
     let report = home.report();
     assert_eq!(report["gpu"]["used"], true);
-    let first = &report["totals"]["gpu_percent"]["first"]["at_ms"];
-    assert!(first.as_u64().unwrap() > 30_000, "{first}");
+    let highest = &report["totals"]["gpu_memory_bytes"]["max"];
+    assert!(highest["value"].as_u64().unwrap() > 0, "{highest}");
+    assert!(highest["at_ms"].as_u64().unwrap() > 30_000, "{highest}");
 }
 
 #[test]

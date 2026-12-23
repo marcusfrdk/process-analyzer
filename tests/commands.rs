@@ -198,6 +198,8 @@ fn quiet_prints_one_line_and_the_summary() {
         "Descriptors",
         "Read",
         "Write",
+        "GPU ",
+        "GPU memory",
     ];
     let table = ended.out.lines().skip(3);
     let labels: Vec<_> = table.take_while(|line| !line.is_empty()).collect();
@@ -378,6 +380,7 @@ fn reports_are_found_by_name_and_by_path() {
         report["id"] = new_id.into();
         report["started_utc"] = started.into();
         report["settings"]["label"] = new_id.into();
+        report["duration_ms"] = 100.into();
         fs::write(
             home.reports().join(format!("{new_id}.json")),
             report.to_string(),
@@ -412,14 +415,11 @@ fn reports_are_found_by_name_and_by_path() {
         ]
     );
     let line = list.out.lines().last().unwrap();
-    for part in [
-        format!("sh ({pid})"),
-        "first".into(),
-        "0.1 s".into(),
-        "complete".into(),
-    ] {
+    for part in [format!("sh ({pid})"), "first".into(), "complete".into()] {
         assert!(line.contains(&part), "{part}: {line}");
     }
+    let copied = list.out.lines().nth(1).unwrap();
+    assert!(copied.contains(" 0.1 s "), "{copied}");
 
     let opens = |wanted: &str, id: &str| {
         let run = |args: &[&str]| {
