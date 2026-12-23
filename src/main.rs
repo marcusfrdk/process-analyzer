@@ -3,6 +3,7 @@ compile_error!(
     "process-analyzer only supports Linux. It reads /proc and uses Linux process handles."
 );
 
+mod docker;
 mod gpu;
 mod linux;
 mod record;
@@ -18,15 +19,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
-use clap::{ArgAction, CommandFactory, Parser, Subcommand, value_parser};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, value_parser};
 use jiff::tz::TimeZone;
 
-use record::{FAILED, OK, Options, USAGE};
+use record::{FAILED, OK, Options, USAGE, Which};
 use report::{print_error, print_lines, print_out, say};
 use split::Role;
 
 const USAGE_LINES: &str = "pa PID [--duration TIME] [--interval TIME] [--label TEXT]
               [--output FILE] [--quiet]
+       pa docker NAME [the same options]
        pa report list
        pa report last [--json]
        pa report ID|PATH [--json]
@@ -41,7 +43,7 @@ They are private. Summaries are not sanitized, so read one before you share it."
 #[command(
     name = "process-analyzer",
     version,
-    about = "Records a running process with its child processes and saves a report.",
+    about = "Records a running process or Docker container and saves a report.",
     help_template = "{about}\n\n{usage-heading} {usage}\n\nOptions:\n{options}{after-help}",
     override_usage = USAGE_LINES,
     after_help = AFTER_HELP,
@@ -56,6 +58,23 @@ struct Cli {
     #[arg(value_name = "PID", required = true, value_parser = value_parser!(u32).range(1..=i64::from(i32::MAX)))]
     pid: Option<u32>,
 
+    #[command(flatten)]
+    recording: Recording,
+
+    /// Print this help
+    #[arg(long, action = ArgAction::Help, global = true)]
+    help: Option<bool>,
+
+    /// Print the version
+    #[arg(long, action = ArgAction::Version)]
+    version: Option<bool>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Args)]
+struct Recording {
     /// Stop after this time
     #[arg(long, value_name = "TIME", value_parser = parse_time)]
     duration: Option<u64>,
@@ -75,21 +94,23 @@ struct Cli {
     /// Hide the live panel
     #[arg(long)]
     quiet: bool,
-
-    /// Print this help
-    #[arg(long, action = ArgAction::Help, global = true)]
-    help: Option<bool>,
-
-    /// Print the version
-    #[arg(long, action = ArgAction::Version)]
-    version: Option<bool>,
-
-    #[command(subcommand)]
-    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Record a Docker container
+    #[command(
+        override_usage = "pa docker NAME [--duration TIME] [--interval TIME] [--label TEXT]
+                      [--output FILE] [--quiet]"
+    )]
+    Docker {
+        /// Its name, its ID, or the beginning of the ID
+        #[arg(value_name = "NAME")]
+        name: Option<OsString>,
+
+        #[command(flatten)]
+        recording: Recording,
+    },
     /// List or show saved reports
     #[command(override_usage = "pa report list
        pa report last [--json]
@@ -134,7 +155,15 @@ fn parse_interval(text: &str) -> Result<u64, String> {
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
     let cli = Cli::try_parse_from(args)?;
     let invalid = |kind, message: &str| Err(Cli::command().error(kind, message));
-    if cli.duration.is_some_and(|duration| duration < cli.interval) {
+    let recording = match &cli.command {
+        Some(Command::Docker { recording, .. }) => recording,
+        _ => &cli.recording,
+    };
+    let interval = recording.interval;
+    if recording
+        .duration
+        .is_some_and(|duration| duration < interval)
+    {
         let message = "--duration must be at least one interval";
         return invalid(ErrorKind::ValueValidation, message);
     }
@@ -181,34 +210,43 @@ fn main() -> ExitCode {
         Role::Copy(user) => user.account(),
         _ => None,
     };
-    ExitCode::from(match (cli.command, cli.pid) {
-        (Some(Command::Report { which, json }), _) => match role {
-            Role::Root(user) => {
-                let error = user.take_over();
-                say(&format!("cannot continue as the user of sudo: {error}"));
-                FAILED
-            }
-            _ if which == "list" => list_reports(account),
-            _ => show_report(account, &which, json),
-        },
-        (None, Some(pid)) => {
-            let options = Options {
-                pid,
-                duration_ms: cli.duration,
-                interval_ms: cli.interval,
-                label: cli.label.map(|label| linux::text(label.as_bytes())),
-                output: cli.output,
-                quiet: cli.quiet,
-                account,
-            };
-            match role {
-                Role::Ordinary => record::run(options, None),
-                Role::Root(user) => record::run(options, Some(user)),
-                Role::Copy(_) => split::write(options),
-                Role::GpuReader => gpu::serve(),
-            }
+    let text = |given: OsString| linux::text(given.as_bytes());
+    let (which, recording) = match (cli.command, cli.pid) {
+        (Some(Command::Report { which, json }), _) => {
+            return ExitCode::from(match role {
+                Role::Root(user) => {
+                    let error = user.take_over();
+                    say(&format!("cannot continue as the user of sudo: {error}"));
+                    FAILED
+                }
+                _ if which == "list" => list_reports(account),
+                _ => show_report(account, &which, json),
+            });
         }
-        (None, None) => USAGE,
+        (Some(Command::Docker { name, recording }), _) => {
+            let Some(name) = name else {
+                say("which container? docker ps lists them.");
+                return ExitCode::from(USAGE);
+            };
+            (Which::Container(text(name)), recording)
+        }
+        (None, Some(pid)) => (Which::Process(pid), cli.recording),
+        (None, None) => return ExitCode::from(USAGE),
+    };
+    let options = Options {
+        which,
+        duration_ms: recording.duration,
+        interval_ms: recording.interval,
+        label: recording.label.map(text),
+        output: recording.output,
+        quiet: recording.quiet,
+        account,
+    };
+    ExitCode::from(match role {
+        Role::Ordinary => record::run(options, None),
+        Role::Root(user) => record::run(options, Some(user)),
+        Role::Copy(_) => split::write(options),
+        Role::GpuReader => gpu::serve(),
     })
 }
 
@@ -249,7 +287,10 @@ fn list_reports(account: Option<u32>) -> u8 {
         let row = [
             entry.id.clone(),
             report.started(&tz),
-            format!("{} ({})", report.target_name(), report.target.pid),
+            match &report.container {
+                Some(container) => container.is.name.clone(),
+                None => format!("{} ({})", report.target_name(), report.target.pid),
+            },
             report.settings.label.clone().unwrap_or_else(|| "-".into()),
             report::length(report.duration_ms),
             report.state_text(store::is_live(report)).into(),
@@ -301,10 +342,19 @@ mod tests {
 
     #[test]
     fn limits_apply_before_anything_starts() {
-        assert_eq!(parsed("1").unwrap().interval, 1000);
-        assert_eq!(parsed("1 --interval 100ms").unwrap().interval, 100);
-        assert_eq!(parsed("1 --interval 60s").unwrap().interval, 60_000);
-        assert_eq!(parsed("1 --duration 1s").unwrap().duration, Some(1000));
+        assert_eq!(parsed("1").unwrap().recording.interval, 1000);
+        assert_eq!(
+            parsed("1 --interval 100ms").unwrap().recording.interval,
+            100
+        );
+        assert_eq!(
+            parsed("1 --interval 60s").unwrap().recording.interval,
+            60_000
+        );
+        assert_eq!(
+            parsed("1 --duration 1s").unwrap().recording.duration,
+            Some(1000)
+        );
         for line in [
             "1 --interval 99ms",
             "1 --interval 61s",

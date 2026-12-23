@@ -1,6 +1,6 @@
 # Process Analyzer
 
-Records the CPU, memory, threads, file descriptors, disk I/O and NVIDIA GPU use of a running Linux process and its child processes, and saves a report.
+Records the CPU, memory, threads, file descriptors, disk I/O and NVIDIA GPU use of a running Linux process with its child processes, or of a Docker container, and saves a report.
 
 ## Requirements
 
@@ -30,6 +30,7 @@ This keeps your saved reports.
 pa PID                  # record until Ctrl+C
 pa PID --duration 10m   # record for ten minutes
 sudo pa PID             # record a process that requires root
+sudo pa docker NAME     # record a Docker container
 pa report last          # show the latest report
 pa report list          # list all reports
 ```

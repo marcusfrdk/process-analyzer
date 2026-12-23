@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::time::Duration;
@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::gpu::Device;
 use crate::record::read_clock;
-use crate::timeline::{Exe, KINDS, METRICS, Metric, Reading, Readings, Reason, Values};
+use crate::timeline::{
+    Exe, KINDS, Limits, METRICS, Metric, Reading, Readings, Reason, Values, sum,
+};
 
 /// From the kernel's `sched.h`.
 const PF_EXITING: u64 = 0x4;
@@ -50,10 +52,12 @@ fn read(folder: &OwnedFd, path: &str) -> Result<Vec<u8>, Errno> {
     let flags = OFlags::RDONLY | OFlags::CLOEXEC;
     let file = rustix::fs::openat(folder, path, flags, Mode::empty())?;
     let mut bytes = Vec::new();
-    match File::from(file).read_to_end(&mut bytes) {
-        Ok(_) => Ok(bytes),
-        Err(error) => Err(Errno::from_io_error(&error).unwrap_or(Errno::IO)),
-    }
+    let read = File::from(file).read_to_end(&mut bytes);
+    read.map(|_| bytes).map_err(errno)
+}
+
+fn errno(error: std::io::Error) -> Errno {
+    Errno::from_io_error(&error).unwrap_or(Errno::IO)
 }
 
 /// For readings that do not decide whether a process requires root.
@@ -213,7 +217,7 @@ pub enum OpenError {
 }
 
 impl OpenError {
-    pub fn message(&self, pid: u32, with_sudo: bool) -> String {
+    pub fn message(&self, pid: impl std::fmt::Display, with_sudo: bool) -> String {
         match self {
             OpenError::Absent => format!("There is no process {pid}."),
             OpenError::Refused if with_sudo => format!("{pid} cannot be read, even with sudo."),
@@ -402,7 +406,7 @@ impl Target {
         }
     }
 
-    pub fn open_child(&self, pid: u32) -> Result<Target, OpenError> {
+    pub fn open_other(&self, pid: u32) -> Result<Target, OpenError> {
         match Target::attach(self.root.clone(), pid) {
             // It may have ended in between.
             Err(OpenError::Inconclusive) => Target::attach(self.root.clone(), pid),
@@ -559,9 +563,14 @@ impl Target {
 
     /// The share of memory and swap that is this process's own, if whatever it
     /// has in common with others is divided among them.
-    pub fn weigh(&self) -> [Reading<u64>; 2] {
+    pub fn weigh(&self, without_files: bool) -> [Reading<u64>; 2] {
         let rollup = read(&self.folder, "smaps_rollup");
-        ["Pss:", "SwapPss:"].map(|key| beside(size(&rollup, key)))
+        let get = |key| beside(size(&rollup, key));
+        let memory = match without_files {
+            true => sum(["Pss_Anon:", "Pss_Shmem:"].map(get)),
+            false => get("Pss:"),
+        };
+        [memory, get("SwapPss:")]
     }
 
     /// What is left of a process that has ended, until its parent collects it.
@@ -652,6 +661,11 @@ impl Target {
         Ok(children)
     }
 
+    pub fn parent_of(&self, pid: u32) -> Option<u32> {
+        let stat = read(&self.root, &format!("{pid}/stat")).ok()?;
+        Some(parse_stat(&stat)?.kin.parent)
+    }
+
     pub fn has_lists_of_children(&self) -> bool {
         read(&self.root, "thread-self/children").is_ok()
     }
@@ -689,6 +703,118 @@ impl Target {
 
     pub fn exit_cause(&self) -> Option<Exit> {
         interpret_exit(pidfd_info(&self.pidfd))
+    }
+}
+
+/// The main process can be in a group of its own below that of the container,
+/// for example with systemd.
+fn whole_group<'a>(path: &'a str, id: &str) -> Option<&'a str> {
+    let end = path.find(id)? + id.len();
+    let rest = path[end..].find('/').unwrap_or(path.len() - end);
+    Some(&path[..end + rest])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoContainer {
+    Version1,
+    Elsewhere,
+}
+
+/// Where the kernel adds up what a container uses.
+#[derive(Debug)]
+pub struct ControlGroup {
+    folder: OwnedFd,
+    /// Becomes ready when something was killed, until it is read again.
+    events: Result<File, Errno>,
+}
+
+impl ControlGroup {
+    /// Docker's answer can be out of date, or be about a virtual machine. Only
+    /// a group with this ID proves that the process belongs to the container.
+    pub fn of(target: &Target, id: &str) -> Result<ControlGroup, NoContainer> {
+        let group = target.control_group();
+        let path = group.value().ok_or(NoContainer::Elsewhere)?;
+        if !path.starts_with('/') {
+            return Err(NoContainer::Version1);
+        }
+        let path = whole_group(path, id).ok_or(NoContainer::Elsewhere)?;
+        ControlGroup::open(&format!("/sys/fs/cgroup{path}")).ok_or(NoContainer::Version1)
+    }
+
+    pub fn open(path: &str) -> Option<ControlGroup> {
+        let folder = open_folder(rustix::fs::CWD, path).ok()?;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+        let events = rustix::fs::openat(&folder, "memory.events", flags, Mode::empty());
+        let events = events.map(File::from);
+        let group = ControlGroup { folder, events };
+        group.pids().ok()?;
+        Some(group)
+    }
+
+    /// Those in groups below it are not in this list.
+    pub fn pids(&self) -> Result<Vec<u32>, Errno> {
+        let list = text(&read(&self.folder, "cgroup.procs")?);
+        Ok(list.lines().filter_map(|pid| pid.parse().ok()).collect())
+    }
+
+    /// CPU time in ticks, memory and swap.
+    pub fn figures(&self, ticks_per_second: u64) -> [(Metric, Reading<u64>); 3] {
+        let get = |file, key| beside(number(&read(&self.folder, file), key));
+        let cpu_us = get("cpu.stat", "usage_usec ");
+        let memory = match (
+            get("memory.current", ""),
+            get("memory.stat", "inactive_file "),
+        ) {
+            // The kernel updates the second one later. Docker ignores it then, too.
+            (Reading::Value(used), Reading::Value(cache)) => {
+                Reading::Value(if cache < used { used - cache } else { used })
+            }
+            (Reading::Value(_), missing) | (missing, _) => missing,
+        };
+        [
+            (
+                Metric::Cpu,
+                cpu_us.map(|us| (u128::from(us) * u128::from(ticks_per_second) / 1_000_000) as u64),
+            ),
+            (Metric::Memory, memory),
+            (Metric::Swap, get("memory.swap.current", "")),
+        ]
+    }
+
+    pub fn limits(&self) -> Limits {
+        let get = |file| -> Reading<Vec<Option<u64>>> {
+            match read(&self.folder, file) {
+                Ok(bytes) => {
+                    let text = text(&bytes);
+                    let words = text.split_whitespace();
+                    Reading::Value(words.map(|word| word.parse().ok()).collect())
+                }
+                Err(error) => Reading::missing(side_reason(error)),
+            }
+        };
+        Limits {
+            memory_limit_bytes: get("memory.max").map(|words| words.first().copied().flatten()),
+            cpu_limit_percent: get("cpu.max").map(|words| match words[..] {
+                [Some(most), Some(period @ 1..)] => Some(most as f64 * 100.0 / period as f64),
+                _ => None,
+            }),
+            oom_kills: self.oom_kills(),
+        }
+    }
+
+    pub fn events(&self) -> Option<&File> {
+        self.events.as_ref().ok()
+    }
+
+    /// Since the container started.
+    pub fn oom_kills(&self) -> Reading<u64> {
+        let file = self.events.as_ref().map_err(|error| *error);
+        let bytes = file.and_then(|mut file| {
+            let mut bytes = Vec::new();
+            let read = file.rewind().and_then(|()| file.read_to_end(&mut bytes));
+            read.map(|_| bytes).map_err(errno)
+        });
+        beside(number(&bytes, "oom_kill "))
     }
 }
 
@@ -754,7 +880,7 @@ pub fn own_start_ticks() -> Result<u64, String> {
 
 pub fn own_peak_memory() -> Reading<u64> {
     let status = std::fs::read("/proc/self/status");
-    let status = status.map_err(|error| Errno::from_io_error(&error).unwrap_or(Errno::IO));
+    let status = status.map_err(errno);
     size(&status, "VmHWM:")
 }
 
@@ -1221,6 +1347,88 @@ pub mod tests {
         assert_eq!(
             target.control_group(),
             Reading::Value("2:cpu:/a; 1:memory:/b".into())
+        );
+    }
+
+    #[test]
+    fn only_the_group_with_the_right_id_is_a_container() {
+        let (fake, target) = Fake::new("container");
+        let id = "ab".repeat(32);
+        let why = |line: &str| {
+            fake.write("42/cgroup", line);
+            ControlGroup::of(&target, &id).unwrap_err()
+        };
+        let other = format!("0::/docker-{}.scope\n", "cd".repeat(32));
+        assert_eq!(
+            why("0::/system.slice/demo.service\n"),
+            NoContainer::Elsewhere
+        );
+        assert_eq!(why(&other), NoContainer::Elsewhere);
+        let old = format!("2:cpu:/docker/{id}\n1:memory:/docker/{id}\n");
+        assert_eq!(why(&old), NoContainer::Version1);
+
+        let whole = "/system.slice/docker-abab.scope";
+        for below in ["", "/init.scope", "/system.slice/x.service"] {
+            assert_eq!(whole_group(&format!("{whole}{below}"), "abab"), Some(whole));
+        }
+        assert_eq!(
+            whole_group("/docker/abab/init", "abab"),
+            Some("/docker/abab")
+        );
+    }
+
+    #[test]
+    fn the_figures_and_limits_of_a_group_are_read() {
+        let (fake, _target) = Fake::new("group");
+        for (file, content) in [
+            ("cgroup.procs", "42\n0\n43\n"),
+            (
+                "cpu.stat",
+                "nr_periods 1\nusage_usec 1234567\nuser_usec 9\n",
+            ),
+            ("memory.current", "1000\n"),
+            ("memory.stat", "anon 5\nactive_file 7\ninactive_file 300\n"),
+            ("memory.max", "max\n"),
+            ("cpu.max", "max 100000\n"),
+            ("memory.events", "oom 3\noom_kill 2\noom_group_kill 1\n"),
+        ] {
+            fake.write(file, content);
+        }
+        let group = ControlGroup::open(fake.path.to_str().unwrap()).unwrap();
+        assert_eq!(group.pids(), Ok(vec![42, 0, 43]));
+        let figures = |group: &ControlGroup| group.figures(100).map(|(_, reading)| reading);
+        let unsupported = || Reading::missing(Reason::Unsupported);
+        assert_eq!(
+            figures(&group),
+            [Reading::Value(123), Reading::Value(700), unsupported()]
+        );
+        let limits = Limits {
+            memory_limit_bytes: Reading::Value(None),
+            cpu_limit_percent: Reading::Value(None),
+            oom_kills: Reading::Value(2),
+        };
+        assert_eq!(group.limits(), limits);
+
+        fake.write("memory.current", "200\n");
+        fake.write("memory.swap.current", "4096\n");
+        fake.write("memory.max", "536870912\n");
+        fake.write("cpu.max", "150000 100000\n");
+        fake.write("memory.events", "oom_kill 3\n");
+        assert_eq!(group.oom_kills(), Reading::Value(3));
+        fs::remove_file(fake.path.join("memory.events")).unwrap();
+        let group = ControlGroup::open(fake.path.to_str().unwrap()).unwrap();
+        let figures = figures(&group);
+        assert_eq!(figures[1..], [Reading::Value(200), Reading::Value(4096)]);
+        let limits = Limits {
+            memory_limit_bytes: Reading::Value(Some(536_870_912)),
+            cpu_limit_percent: Reading::Value(Some(150.0)),
+            oom_kills: unsupported(),
+        };
+        assert_eq!(group.limits(), limits);
+        fs::remove_file(fake.path.join("cpu.max")).unwrap();
+        assert_eq!(
+            group.limits().cpu_limit_percent.reason(),
+            unsupported().reason()
         );
     }
 

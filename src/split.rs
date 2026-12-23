@@ -611,6 +611,7 @@ mod tests {
             taken: 3,
             skipped: 1,
             dropped: 0,
+            oom_kills: Vec::new(),
             collector: None,
         })));
         messages

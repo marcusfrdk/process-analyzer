@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustix::time::ClockId;
 
 use crate::gpu::Device;
-use crate::linux::{Gone, Kin, Liveness, Look, OpenError, Seen, Target};
+use crate::linux::{ControlGroup, Gone, Kin, Liveness, Look, OpenError, Seen, Target};
 use crate::record::read_clock;
 use crate::timeline::{Group, KINDS, Metric, Part, Reading, Readings, Reason, sum};
 
@@ -67,8 +67,9 @@ pub struct Found {
     pub group: Group,
 }
 
-/// The chosen process and its descendants.
+/// The chosen process and its descendants, and everything else in its container.
 pub struct Tree {
+    container: Option<ControlGroup>,
     /// The chosen one first, and every parent before its children.
     members: Vec<Member>,
     /// Children that cannot be opened, and whether that is because they require
@@ -99,12 +100,13 @@ fn work(seen: &Seen, metric: Metric) -> Reading<u64> {
 }
 
 /// Memory and swap, with what it shares divided among those that share it.
-fn weigh(target: &Target, seen: &Seen) -> [Reading<u64>; 2] {
+/// Files can be charged to another container.
+fn weigh(target: &Target, seen: &Seen, without_files: bool) -> [Reading<u64>; 2] {
     let memory = get(seen, Metric::Memory);
     if memory.value().is_none() {
         return [memory.clone(), memory];
     }
-    let weight = target.weigh();
+    let weight = target.weigh(without_files);
     match weight[0].value() {
         None if target.is_ending() => [Reading::Value(0), Reading::Value(0)],
         _ => weight,
@@ -125,8 +127,9 @@ fn merge(looks: Vec<Look>) -> Option<Look> {
 }
 
 impl Tree {
-    pub fn new(chosen: Target) -> Tree {
+    pub fn new(chosen: Target, container: Option<ControlGroup>) -> Tree {
         Tree {
+            container,
             has_lists: chosen.has_lists_of_children(),
             members: vec![chosen.into()],
             outside: BTreeMap::new(),
@@ -142,6 +145,10 @@ impl Tree {
         &self.members[0].target
     }
 
+    pub fn container(&self) -> Option<&ControlGroup> {
+        self.container.as_ref()
+    }
+
     #[cfg(test)]
     pub fn chosen_mut(&mut self) -> &mut Target {
         &mut self.members[0].target
@@ -154,6 +161,8 @@ impl Tree {
         look: bool,
         is_weighing_due: bool,
     ) -> Result<Found, Gone> {
+        let container = self.container.as_ref();
+        let whole = container.map(|group| (group.figures(ticks_per_second), group.limits()));
         let before = std::mem::take(&mut self.outside);
         let is_complete = self.find(t_ms, &before);
         let is_one_gone = before.keys().any(|pid| !self.outside.contains_key(pid));
@@ -179,15 +188,17 @@ impl Tree {
         let start_us = thread_cpu_us();
         let not_due = || Reading::missing(Reason::NotDue);
         let chosen = running[0].1;
-        let weights: Vec<[Reading<u64>; 2]> = match (self.has_had_children, is_weighing_due) {
+        let is_divided = self.has_had_children || whole.is_some();
+        let weights: Vec<[Reading<u64>; 2]> = match (is_divided, is_weighing_due) {
             (false, _) => vec![[Metric::Memory, Metric::Swap].map(|metric| get(chosen, metric))],
             (true, true) => {
-                let weights = running.iter().map(|(one, seen)| weigh(&one.target, seen));
-                weights.collect()
+                let one =
+                    |(one, seen): &(&Member, &Seen)| weigh(&one.target, seen, whole.is_some());
+                running.iter().map(one).collect()
             }
             (true, false) => vec![[not_due(), not_due()]],
         };
-        let has_weighed = self.has_had_children && is_weighing_due;
+        let has_weighed = is_divided && is_weighing_due;
         let weighed_us = has_weighed.then(|| thread_cpu_us() - start_us);
         let [memory, swap] = [0, 1].map(|i| sum(weights.iter().map(|weight| weight[i].clone())));
 
@@ -207,7 +218,8 @@ impl Tree {
             left_out,
             is_incomplete: !is_complete,
             breaks_rates,
-            is_pss: self.has_had_children,
+            is_pss: self.has_had_children && whole.is_none(),
+            limits: whole.as_ref().map(|(_, limits)| limits.clone()),
         };
 
         let mut readings = chosen.readings.clone();
@@ -234,7 +246,8 @@ impl Tree {
                 sum(running.iter().map(|(_, seen)| get(seen, metric))),
             );
         }
-        for (metric, reading) in self.chosen().host() {
+        let whole = whole.into_iter().flat_map(|(figures, _)| figures);
+        for (metric, reading) in whole.chain(self.chosen().host()) {
             readings.values[metric as usize] = reading;
         }
 
@@ -282,21 +295,30 @@ impl Tree {
         }
 
         let mut is_complete = true;
+        let mut container = self.container.as_ref();
         let mut next = 0;
-        while let Some(member) = self.members.get(next) {
-            let parent = &member.target;
-            let children = match (is_running[next], self.has_lists) {
-                (false, _) => Vec::new(),
-                (true, true) => match parent.children() {
+        loop {
+            let children = match self.members.get(next) {
+                Some(_) if !is_running[next] => Vec::new(),
+                Some(member) if self.has_lists => match member.target.children() {
                     Ok(children) => children,
                     Err(_) => {
-                        is_complete &= parent.liveness() != Liveness::Alive;
+                        is_complete &= member.target.liveness() != Liveness::Alive;
                         Vec::new()
                     }
                 },
-                (true, false) => by_parent.remove(&parent.pid).unwrap_or_default(),
+                Some(member) => by_parent.remove(&member.target.pid).unwrap_or_default(),
+                // Docker starts some processes of a container from outside.
+                None => match container.take().map(ControlGroup::pids) {
+                    None => break,
+                    Some(Ok(pids)) => self.outsiders(pids, &known),
+                    Some(Err(_)) => {
+                        is_complete &= self.chosen().liveness() != Liveness::Alive;
+                        Vec::new()
+                    }
+                },
             };
-            next += 1;
+            next += usize::from(next < self.members.len());
             let mut found = Vec::new();
             for pid in children {
                 if known.contains(&pid) || self.outside.contains_key(&pid) {
@@ -306,7 +328,7 @@ impl Tree {
                     is_complete = false;
                     break;
                 }
-                match parent.open_child(pid) {
+                match self.chosen().open_other(pid) {
                     Ok(child) => {
                         known.insert(pid);
                         found.push(child);
@@ -329,6 +351,21 @@ impl Tree {
             }
         }
         is_complete
+    }
+
+    /// Those whose parent is no member. The others are found through it, so that
+    /// every parent still comes before its children.
+    fn outsiders(&self, pids: Vec<u32>, known: &BTreeSet<u32>) -> Vec<u32> {
+        let all: BTreeSet<u32> = pids.iter().copied().collect();
+        let mut new = pids;
+        new.retain(|pid| {
+            !known.contains(pid)
+                && self
+                    .chosen()
+                    .parent_of(*pid)
+                    .is_some_and(|parent| !all.contains(&parent) && !known.contains(&parent))
+        });
+        new
     }
 
     /// Children before their parents. If a child is gone when it is read, then
@@ -606,7 +643,7 @@ mod tests {
             let (fake, mut target) = Fake::new(&format!("family-{name}"));
             target.start_ticks = chosen.start_ticks;
             let family = Family {
-                tree: Tree::new(target),
+                tree: Tree::new(target, None),
                 fakes: vec![fake],
                 t_ms: 0,
             };
@@ -883,7 +920,7 @@ mod tests {
         }
 
         fn tree(&self) -> Tree {
-            Tree::new(Target::open(self.0.id()).unwrap())
+            Tree::new(Target::open(self.0.id()).unwrap(), None)
         }
     }
 
@@ -945,6 +982,46 @@ stay.set()",
     }
 
     #[test]
+    fn processes_from_outside_are_found_through_the_container() {
+        let family = "import os, sys
+ready, told = os.pipe()
+if os.fork() == 0:
+    grandchild = os.fork()
+    if grandchild:
+        os.write(told, b'%d %d' % (os.getpid(), grandchild))
+    sys.stdin.read()
+    os._exit(0)
+print(os.read(ready, 100).decode(), flush=True)
+sys.stdin.read()";
+        // The second one takes the place of Docker, and only started some.
+        let (chosen, docker) = (Program::python(family), Program::python(family));
+        let (folder, _target) = Fake::new("container-of-two");
+        let mut expected = vec![chosen.0.id()];
+        expected.extend(chosen.1.iter().chain(&docker.1));
+        // Children first, because the kernel promises no order.
+        let pids = expected.iter().rev();
+        let list: String = pids.map(|pid| format!("{pid}\n")).collect();
+        folder.write("cgroup.procs", &list);
+        folder.write("cpu.stat", "usage_usec 5000000\n");
+        folder.write("memory.current", "9000\n");
+        folder.write("memory.stat", "inactive_file 1000\n");
+        for has_lists in [true, false] {
+            let container = ControlGroup::open(folder.path.to_str().unwrap());
+            let mut tree = Tree::new(Target::open(chosen.0.id()).unwrap(), container);
+            tree.has_lists = has_lists;
+            let found = tree.at(0);
+            assert_eq!(found.pids(), expected, "{has_lists}");
+            assert_eq!(found.get(Metric::Processes), 5);
+            assert_eq!(found.get(Metric::Cpu), 500);
+            assert_eq!(found.get(Metric::Memory), 8000);
+            assert!(!found.group.is_pss);
+            let limits = found.group.limits.unwrap();
+            assert_eq!(limits.oom_kills.reason(), Some(Reason::Unsupported));
+            assert!(found.group.parts.iter().all(|part| part.memory > Some(0)));
+        }
+    }
+
+    #[test]
     fn shared_memory_counts_once() {
         let program = Program::python(
             "import os, sys
@@ -976,7 +1053,7 @@ for pid in pids:
     fn the_tool_never_counts_itself() {
         // The test runner started this process.
         let parent = rustix::process::getppid().unwrap().as_raw_pid();
-        let mut tree = Tree::new(Target::open(parent as u32).unwrap());
+        let mut tree = Tree::new(Target::open(parent as u32).unwrap(), None);
         let own = std::process::id();
         for has_lists in [true, false] {
             tree.has_lists = has_lists;

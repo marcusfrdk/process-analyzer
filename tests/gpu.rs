@@ -7,6 +7,7 @@ mod common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdout, Command};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use common::*;
@@ -413,6 +414,9 @@ fn no_reader_outlives_the_tool() {
 }
 
 /// A program with a real card, which does what it is told.
+/// Only one test needs the card for itself.
+static CARD: RwLock<()> = RwLock::new(());
+
 struct RealCard {
     target: Target,
     answers: BufReader<ChildStdout>,
@@ -449,6 +453,7 @@ fn wait(seconds: f64) {
 #[test]
 #[ignore = "needs an NVIDIA card"]
 fn real_card_use_follows_the_load() {
+    let _card = CARD.write();
     let home = Home::new("real-use");
     let mut card = RealCard::new();
     card.tell("open");
@@ -488,6 +493,7 @@ fn real_card_use_follows_the_load() {
 #[test]
 #[ignore = "needs an NVIDIA card"]
 fn real_card_memory_follows_an_allocation() {
+    let _card = CARD.read();
     let home = Home::new("real-memory");
     let mut card = RealCard::new();
     card.tell("open");
@@ -504,6 +510,7 @@ fn real_card_memory_follows_an_allocation() {
 #[test]
 #[ignore = "needs an NVIDIA card"]
 fn real_card_children_add_up() {
+    let _card = CARD.read();
     let home = Home::new("real-children");
     let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gpu_load.py");
     let target = Target::python(&format!(
@@ -535,6 +542,7 @@ print('ready', flush=True); sys.stdin.read()"
 #[test]
 #[ignore = "needs an NVIDIA card"]
 fn real_card_readings_have_their_own_pace() {
+    let _card = CARD.read();
     let home = Home::new("real-pace");
     let mut card = RealCard::new();
     card.tell("open");
@@ -558,6 +566,7 @@ fn real_card_readings_have_their_own_pace() {
 #[test]
 #[ignore = "needs an NVIDIA card"]
 fn real_card_opened_later_is_noticed() {
+    let _card = CARD.read();
     let home = Home::new("real-later");
     let mut card = RealCard::new();
     let report = card.record(&home, &[], |card| {
@@ -574,6 +583,7 @@ fn real_card_opened_later_is_noticed() {
 #[test]
 #[ignore = "needs an NVIDIA card"]
 fn real_card_report_names_no_other_program() {
+    let _card = CARD.read();
     let home = Home::new("real-private");
     let (mut card, mut other) = (RealCard::new(), RealCard::new());
     card.tell("open");
@@ -599,6 +609,7 @@ fn real_card_report_names_no_other_program() {
 #[test]
 #[ignore = "needs an NVIDIA card"]
 fn real_card_library_is_loaded_only_by_the_reader() {
+    let _card = CARD.read();
     for change in [None, Some(())] {
         let home = Home::new("real-loads");
         let mut card = RealCard::new();

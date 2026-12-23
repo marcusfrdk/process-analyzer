@@ -2,7 +2,7 @@
 name = "process-analyzer"
 version = "0.1.0"
 edition = "2024"
-description = "Records one running Linux process and always leaves a saved report behind"
+description = "Records a running Linux process or Docker container and saves a report"
 license = "MIT"
 publish = false
 

@@ -24,11 +24,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --no-fail-fast
+      - name: Test with containers
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast --test docker -- --include-ignored
       - run: sudo apt-get update && sudo apt-get install --yes strace
         if: ${{ !cancelled() }}
       - name: Test with sudo
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast --test commands --test elevated -- --include-ignored
+        run: cargo test --locked --no-fail-fast --test commands --test docker --test elevated -- --include-ignored
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
       - name: Install as the README says

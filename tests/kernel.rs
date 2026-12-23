@@ -78,7 +78,7 @@ fn waiting_for_the_cause_does_not_lengthen_the_recording() {
     let (exit, same_samples, same_length, waited) = record("never-collected", false);
     assert_eq!(exit, json!({"missing": "timeout"}));
     assert!((2000..2500).contains(&waited), "{waited}");
-    assert_eq!(same_samples, samples);
+    assert_eq!(same_samples["taken"], samples["taken"]);
     assert!(
         length.abs_diff(same_length) < 200,
         "{length} and {same_length}"

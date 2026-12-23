@@ -7,10 +7,11 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::docker;
 use crate::linux::Exit;
 use crate::timeline::{
-    Event, Exe, LISTED, Loss, METRICS, Metric, Peak, Point, Reading, Reason, Recorder, SLOTS, Slot,
-    Stat, Values,
+    Event, Exe, LISTED, Limits, Loss, METRICS, Metric, Peak, Point, Reading, Reason, Recorder,
+    SLOTS, Slot, Stat, Values,
 };
 
 /// Since version 2, the figures include child processes.
@@ -324,6 +325,17 @@ pub struct Processes {
     pub others: BTreeMap<Name, Option<Figure>>,
 }
 
+/// If there is one, CPU, memory and swap are those of the whole container, as
+/// Docker counts them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Container {
+    #[serde(flatten)]
+    pub is: docker::Container,
+    /// The kills are those during the recording.
+    #[serde(flatten)]
+    pub limits: Limits,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Card {
     pub name: Reading<String>,
@@ -438,6 +450,8 @@ pub struct Report {
     /// Absent in version 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processes: Option<Processes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<Container>,
     /// Absent in reports from before this was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<Gpu>,
@@ -453,6 +467,7 @@ pub struct Facts {
     pub target: Target,
     pub settings: Settings,
     pub system: System,
+    pub container: Option<docker::Container>,
     pub gpu: Gpu,
 }
 
@@ -601,6 +616,7 @@ impl Report {
                 collected_cpu: whole(Metric::ChildrenCpu),
             },
             processes: Some(processes(recorder, facts.target.pid)),
+            container: facts.container.clone().map(|is| container(is, recorder)),
             gpu: Some(facts.gpu.clone()),
             host: Host {
                 totals: named(true).collect(),
@@ -660,12 +676,29 @@ impl Report {
     }
 }
 
+fn container(is: docker::Container, recorder: &Recorder) -> Container {
+    let limits = recorder.limits.as_ref();
+    let missing = Reason::Failed;
+    Container {
+        is,
+        limits: Limits {
+            memory_limit_bytes: limits.map_or(Reading::missing(missing), |limits| {
+                limits.memory_limit_bytes.clone()
+            }),
+            cpu_limit_percent: limits.map_or(Reading::missing(missing), |limits| {
+                limits.cpu_limit_percent.clone()
+            }),
+            oom_kills: recorder.oom_kills(),
+        },
+    }
+}
+
 fn processes(recorder: &Recorder, chosen: u32) -> Processes {
     let mut others = LISTED.map(|metric| recorder.track(metric).total.mean());
     let listed = recorder.processes(chosen).into_iter().map(|process| {
         let shares = recorder.shares(process);
         for (rest, (mean, _)) in others.iter_mut().zip(shares) {
-            *rest = rest.zip(mean).map(|(rest, mean)| rest - mean);
+            *rest = rest.map(|rest| rest - mean.unwrap_or(0.0));
         }
         let shares = shares.map(|(mean, max)| Share {
             mean: mean.map(Figure),
@@ -995,20 +1028,30 @@ pub fn wants_color() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
-fn header(label: Option<&str>, name: &str, pid: u32, right: String, width: usize) -> Vec<Line> {
+/// The titles stand before the target, the last one first if there is no room
+/// for all.
+fn header(
+    titles: [Option<&str>; 2],
+    name: &str,
+    pid: u32,
+    right: String,
+    width: usize,
+) -> Vec<Line> {
     let pid = pid.to_string();
     let name = fit(&escape(name), width.saturating_sub(pid.len() + 1));
-    let target = format!("{name} {pid}");
-    let label = label.map(escape).filter(|label| !label.is_empty());
-    let label = label.map(|label| fit(&label, width.saturating_sub(columns(&target) + 2)));
-
-    let mut line = Line::default();
-    match label.filter(|label| columns(label) > 1) {
-        Some(label) => {
-            line.add(Style::Bold, label);
-            line.add(Style::Plain, format!("  {target}"));
+    let mut parts = vec![format!("{name} {pid}")];
+    let mut room = width.saturating_sub(columns(&parts[0]));
+    for title in titles.into_iter().rev().flatten() {
+        let title = fit(&escape(title), room.saturating_sub(2));
+        if columns(&title) > usize::from(title.ends_with('…')) {
+            room -= columns(&title) + 2;
+            parts.insert(0, title);
         }
-        None => line.add(Style::Bold, target),
+    }
+
+    let mut line = Line::new(Style::Bold, parts.remove(0));
+    for part in parts {
+        line.add(Style::Plain, format!("  {part}"));
     }
     let right = Line::new(Style::Dim, right);
     let used = line.width() + right.width();
@@ -1149,6 +1192,24 @@ fn soft_limit(limit: Option<f64>) -> String {
     format!("soft limit {}", limit.map_or("n/a".into(), count))
 }
 
+fn container_limit(metric: Metric, limits: &Limits) -> Option<String> {
+    let limit = match metric {
+        Metric::Cpu => limits
+            .cpu_limit_percent
+            .clone()
+            .map(|limit| limit.map(percent)),
+        Metric::Memory => {
+            let limit = limits.memory_limit_bytes.clone();
+            limit.map(|limit| limit.map(|limit| bytes(limit as f64)))
+        }
+        _ => return None,
+    };
+    match limit {
+        Reading::Value(limit) => limit.map(|limit| format!("limit {limit}")),
+        Reading::Missing { .. } => Some("limit n/a".into()),
+    }
+}
+
 pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) -> Vec<Line> {
     let width = columns.min(WIDEST);
     let value = |metric: Metric| {
@@ -1186,6 +1247,9 @@ pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) ->
         if metric == Metric::Descriptors && value(metric).is_some() && is_alone {
             row.beside = Some(soft_limit(value(Metric::DescriptorLimit)));
         }
+        let limits = recorder.limits.as_ref();
+        let limit = limits.and_then(|limits| container_limit(metric, limits));
+        row.beside = limit.or(row.beside);
         row
     });
 
@@ -1194,8 +1258,12 @@ pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) ->
         time += &format!(" / {}", clock(duration_ms));
     }
     let name = recorder.name.as_deref().unwrap_or("unknown");
-    let label = facts.settings.label.as_deref();
-    let mut lines = header(label, name, facts.target.pid, time, width);
+    let container = facts.container.as_ref();
+    let titles = [
+        facts.settings.label.as_deref(),
+        container.map(|found| found.name.as_str()),
+    ];
+    let mut lines = header(titles, name, facts.target.pid, time, width);
     lines.push(Line::default());
     lines.extend(table(&[], &rows, width));
     lines
@@ -1286,13 +1354,20 @@ impl Report {
                 let limit = self.total(Metric::DescriptorLimit);
                 row.beside = Some(soft_limit(limit.and_then(|limit| point(limit.last))));
             }
+            let limits = self.container.as_ref().map(|container| &container.limits);
+            let limit = limits.and_then(|limits| container_limit(metric, limits));
+            row.beside = limit.or(row.beside);
             row
         });
 
         let started = self.started_utc.local(&view.tz, "%-d %b %Y %H:%M");
         let time = format!("{started} · {}", length(self.duration_ms));
-        let label = self.settings.label.as_deref();
-        let mut lines = header(label, self.target_name(), self.target.pid, time, width);
+        let container = self.container.as_ref();
+        let titles = [
+            self.settings.label.as_deref(),
+            container.map(|container| container.is.name.as_str()),
+        ];
+        let mut lines = header(titles, self.target_name(), self.target.pid, time, width);
         lines.push(Line::default());
         lines.extend(table(&["mean", "max", "last"], &rows, width));
         lines.extend(self.process_list(width));
@@ -1329,7 +1404,7 @@ impl Report {
             .split_at(processes.listed.len().min(MOST_LISTED));
         for process in rest {
             for (others, mean) in others.iter_mut().zip(process.means()) {
-                *others = others.zip(mean).map(|(others, mean)| others + mean);
+                *others = others.map(|others| others + mean.unwrap_or(0.0));
             }
         }
         let figures = |means: [Option<f64>; LISTED.len()]| -> [String; LISTED.len()] {
@@ -1410,6 +1485,20 @@ impl Report {
             _ => {}
         }
 
+        let container = self.container.as_ref();
+        let killed = container.map(|container| container.limits.oom_kills.value());
+        match killed {
+            None | Some(Some(0)) => {}
+            Some(None) => {
+                let unknown = "Out-of-memory kills not readable";
+                notes.push((Style::Alert, unknown.into()));
+            }
+            Some(Some(killed)) => {
+                let killed = plural(*killed, "process", "processes");
+                notes.push((Style::Alert, format!("{killed} killed, out of memory")));
+            }
+        }
+
         let mut note = |text: String| notes.push((Style::Plain, text));
         let samples = &self.samples;
         if samples.skipped > 0 {
@@ -1447,14 +1536,18 @@ impl Report {
         if let Some(peak) = self.hidden_peak() {
             note(format!("Memory reached {} between samples", bytes(peak)));
         }
-        match self.processes.as_ref().map_or(0, |found| found.left_out) {
-            0 => {}
-            left_out if self.analyzer.collector.is_some() => {
-                let left_out = plural(left_out, "process", "processes");
-                note(format!("{left_out} not readable, not included"));
-            }
-            1 => note("1 process requires root, not included".into()),
-            left_out => note(format!("{left_out} processes require root, not included")),
+        let left_out = self.processes.as_ref().map_or(0, |found| found.left_out);
+        if left_out > 0 {
+            let why = match (self.analyzer.collector.is_some(), left_out) {
+                (true, _) => "not readable",
+                (false, 1) => "requires root",
+                (false, _) => "require root",
+            };
+            let left_out = plural(left_out, "process", "processes");
+            note(match container {
+                Some(_) => format!("{left_out} {why}, included only in CPU and memory"),
+                None => format!("{left_out} {why}, not included"),
+            });
         }
         let children = self.children.running.as_ref();
         let children = children.and_then(|running| running.last);
@@ -1462,7 +1555,9 @@ impl Report {
             let children = plural(children.value.0 as u64, "running child", "running children");
             note(format!("{children}, not included"));
         }
-        let kills = self.total(Metric::HostOomKills);
+        // The host counts those in the container, too.
+        let host = self.total(Metric::HostOomKills);
+        let kills = host.filter(|_| killed.flatten().is_none());
         if let Some(kills) = kills.and_then(|kills| kills.change).filter(|n| *n > 0) {
             let kills = plural(kills, "out-of-memory kill", "out-of-memory kills");
             note(format!("Host: {kills}"));
@@ -1473,7 +1568,8 @@ impl Report {
     /// The kernel has such a peak only for each process by itself.
     fn hidden_peak(&self) -> Option<f64> {
         let processes = self.processes.as_ref();
-        if processes.is_some_and(|found| found.pss_from_ms.is_some()) {
+        let is_sum = processes.is_some_and(|found| found.pss_from_ms.is_some());
+        if is_sum || self.container.is_some() {
             return None;
         }
         let peaks = self.programs.iter().map(|program| &program.kernel_peak);
@@ -1510,7 +1606,9 @@ impl Report {
 pub mod tests {
     use super::*;
     use crate::timeline::Part;
-    use crate::timeline::tests::{FAILED, add_group, exe, part, recorder, sample};
+    use crate::timeline::tests::{
+        FAILED, add_container, add_group, exe, not_weighed, part, recorder, sample,
+    };
 
     pub fn facts() -> Facts {
         Facts {
@@ -1534,6 +1632,7 @@ pub mod tests {
                 ticks_per_second: 100,
                 cpu_resolution_percent: cpu_resolution(100, 1000),
             },
+            container: None,
             gpu: Gpu::default(),
         }
     }
@@ -2081,6 +2180,108 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
   Others                        30%          0        n/a        n/a
 ";
         assert!(text.contains(expected), "{text}");
+    }
+
+    #[test]
+    fn a_container_has_its_name_and_limits() {
+        const MIB: u64 = 1 << 20;
+        let mut recorder = recorder();
+        let weighed = vec![part(42, 7, 0, 90 * MIB), part(50, 8, 0, 30 * MIB)];
+        let later = vec![
+            not_weighed(part(42, 7, 10, 0)),
+            not_weighed(part(51, 9, 0, 0)),
+        ];
+        add_container(&mut recorder, 0, 200 * MIB, weighed, 1);
+        add_container(&mut recorder, 50, 400 * MIB, later, 3);
+        let mut report = build(&recorder, None);
+        let is = docker::Container {
+            id: "ab".repeat(32),
+            name: "shop-db".into(),
+            image: "postgres:17".into(),
+        };
+        report.container = Some(container(is.clone(), &recorder));
+        let text = summary(&report);
+        assert!(text.starts_with("shop-db  target 42   "), "{text}");
+        let expected = "
+  CPU                50%        50%        50%  limit 200%
+  Memory         300 MiB    400 MiB    400 MiB  ▅█  limit 512 MiB
+";
+        assert!(text.contains(expected), "{text}");
+        let expected = "
+  process 42 42                 10%     90 MiB        n/a        n/a
+  process 50 50                  0%     15 MiB        n/a        n/a
+  process 51 51                  0%        n/a        n/a        n/a
+  Others                        40%    195 MiB        n/a        n/a
+";
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("\n  2 processes killed, out of memory\n"));
+
+        report.processes.as_mut().unwrap().left_out = 1;
+        let found = notes(&report, &view());
+        let left_out = "1 process requires root, included only in CPU and memory";
+        assert!(found.iter().any(|note| note == left_out), "{found:?}");
+
+        let mut facts = facts();
+        facts.settings.label = Some("a label".into());
+        facts.container = Some(is.clone());
+        let text = print(&panel(&recorder, &facts, 1_500, 77));
+        assert!(text.starts_with("a label  shop-db  target 42 "), "{text}");
+        assert!(row(&text, "CPU").ends_with("  limit 200%"));
+        assert!(row(&text, "Memory").ends_with("  limit 512 MiB"));
+        let narrow = print(&panel(&recorder, &facts, 1_500, 25));
+        assert!(
+            narrow.starts_with("a la…  shop-db  target 42\n"),
+            "{narrow}"
+        );
+
+        let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+        let expected = serde_json::json!({
+            "id": is.id, "name": "shop-db", "image": "postgres:17",
+            "memory_limit_bytes": 536_870_912, "cpu_limit_percent": 200.0, "oom_kills": 2,
+        });
+        assert_eq!(json["container"], expected);
+        let mut opened = Report::parse(report.to_json().as_bytes()).unwrap();
+        assert_eq!(summary(&opened), summary(&report));
+
+        let limits = &mut opened.container.as_mut().unwrap().limits;
+        limits.cpu_limit_percent = Reading::Value(None);
+        limits.memory_limit_bytes = Reading::missing(Reason::Failed);
+        let text = summary(&Report::parse(opened.to_json().as_bytes()).unwrap());
+        assert!(row(&text, "CPU").ends_with("  50%"), "{text}");
+        assert!(row(&text, "Memory").ends_with("  limit n/a"), "{text}");
+    }
+
+    #[test]
+    fn a_container_has_no_notes_about_its_host() {
+        let mut recorder = recorder();
+        for kills in 0..2 {
+            add_container(&mut recorder, 0, 1, Vec::new(), kills);
+        }
+        let mut report = build(&recorder, None);
+        let change = |report: &mut Report| {
+            let host = report.host.totals.get_mut("oom_kills_per_s").unwrap();
+            host.change = Some(1);
+        };
+        change(&mut report);
+        assert_eq!(
+            notes(&report, &view()).last().unwrap(),
+            "Host: 1 out-of-memory kill"
+        );
+        report.container = Some(container(docker::Container::default(), &recorder));
+        assert_eq!(
+            notes(&report, &view()).last().unwrap(),
+            "1 process killed, out of memory"
+        );
+
+        recorder.count_kills(Reading::Value(0));
+        recorder.count_kills(Reading::missing(Reason::Failed));
+        report.container = Some(container(docker::Container::default(), &recorder));
+        let found = notes(&report, &view());
+        let expected = [
+            "Out-of-memory kills not readable",
+            "Host: 1 out-of-memory kill",
+        ];
+        assert_eq!(found[found.len() - 2..], expected);
     }
 
     #[test]

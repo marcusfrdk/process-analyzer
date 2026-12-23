@@ -14,8 +14,9 @@ use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
+use crate::docker::{self, Container};
 use crate::gpu::{self, Device, Figures};
-use crate::linux::{self, Exit, Gone, Liveness, NoExit, OpenError};
+use crate::linux::{self, ControlGroup, Exit, Gone, Liveness, NoContainer, NoExit, OpenError};
 use crate::report::{
     self, Analyzer, End, Facts, Figure, Gpu, Line, Report, Settings, Stop, StopReason, Target, Use,
     Utc,
@@ -23,7 +24,7 @@ use crate::report::{
 use crate::split::{self, Broken, Connection, User};
 use crate::store::{Failure, Store};
 use crate::timeline::{Group, Metric, Reading, Readings, Reason, Recorder, Sample};
-use crate::tree::{Found, Tree};
+use crate::tree::{self, Tree};
 
 pub const OK: u8 = 0;
 pub const FAILED: u8 = 1;
@@ -39,8 +40,13 @@ const EXIT_CAUSE_STEP: Duration = Duration::from_millis(20);
 /// One tick of the usual CPU clock, which hides anything shorter.
 const LATE_MS: u64 = 10;
 
+pub enum Which {
+    Process(u32),
+    Container(String),
+}
+
 pub struct Options {
-    pub pid: u32,
+    pub which: Which,
     pub duration_ms: Option<u64>,
     pub interval_ms: u64,
     pub label: Option<String>,
@@ -308,6 +314,7 @@ pub struct Start {
     pub pid: u32,
     pub start_ticks: u64,
     pub control_group: Reading<String>,
+    pub container: Option<Container>,
     pub system: linux::System,
 }
 
@@ -331,6 +338,8 @@ pub struct Closing {
     pub taken: u64,
     pub skipped: u64,
     pub dropped: u64,
+    /// In a container, the counts after the last sample.
+    pub oom_kills: Vec<Reading<u64>>,
     pub collector: Option<Use>,
 }
 
@@ -354,9 +363,10 @@ impl From<StopReason> for Ending {
     }
 }
 
+const STOPPED_TOO_EARLY: &str = "Stopped before the recording began. There is no report.";
+
 pub fn stopped_too_early() -> Ending {
-    let line = "stopped before the recording began. There is no report.";
-    Ending::NotBegun(FAILED, line.into())
+    Ending::NotBegun(FAILED, STOPPED_TOO_EARLY.into())
 }
 
 enum Output {
@@ -365,6 +375,8 @@ enum Output {
 }
 
 struct Session<'a> {
+    /// The container, or else the PID.
+    name: String,
     tree: Tree,
     signals: &'a Signals,
     output: Output,
@@ -375,6 +387,8 @@ struct Session<'a> {
     weighings: Pace,
     start: Now,
     taken: u64,
+    announced_kills: Option<Reading<u64>>,
+    is_group_gone: bool,
 }
 
 pub fn run(options: Options, user: Option<User>) -> u8 {
@@ -387,9 +401,18 @@ pub fn run(options: Options, user: Option<User>) -> u8 {
         Err(error) => return fail(FAILED, format!("cannot handle signals: {error}")),
     };
     linux::allow_many_descriptors();
-    let target = match linux::Target::open(options.pid) {
-        Ok(target) => target,
-        Err(error) => return fail(NOT_OBSERVED, error.message(options.pid, user.is_some())),
+    let (target, container, group) = match find(&options.which, user.is_some()) {
+        Ok(found) => found,
+        Err(_) if signals.stop().is_some() => return fail(FAILED, STOPPED_TOO_EARLY.into()),
+        Err(line) => {
+            // It can begin with a name.
+            report::print_error(&line);
+            return NOT_OBSERVED;
+        }
+    };
+    let name = match &container {
+        Some(container) => container.name.clone(),
+        None => target.pid.to_string(),
     };
     let system = match linux::System::read() {
         Ok(system) => system,
@@ -399,6 +422,7 @@ pub fn run(options: Options, user: Option<User>) -> u8 {
         pid: target.pid,
         start_ticks: target.start_ticks,
         control_group: target.control_group(),
+        container,
         system,
     };
     let (interval_ms, duration_ms) = (options.interval_ms, options.duration_ms);
@@ -414,7 +438,8 @@ pub fn run(options: Options, user: Option<User>) -> u8 {
     };
 
     hold("PROCESS_ANALYZER_HOLD_FIRST_SAMPLE");
-    let mut session = Session::new(target, &signals, output, interval_ms, duration_ms);
+    let tree = Tree::new(target, group);
+    let mut session = Session::new(name, tree, &signals, output, interval_ms, duration_ms);
     let ending = match session.begin() {
         Ok(()) => session.record(),
         Err(ending) => ending,
@@ -422,16 +447,44 @@ pub fn run(options: Options, user: Option<User>) -> u8 {
     session.finish(ending)
 }
 
+type Found = (linux::Target, Option<Container>, Option<ControlGroup>);
+
+fn find(which: &Which, with_sudo: bool) -> Result<Found, String> {
+    let name = match which {
+        Which::Container(name) => name,
+        Which::Process(pid) => {
+            let target = linux::Target::open(*pid);
+            let target = target.map_err(|error| error.message(pid, with_sudo))?;
+            return Ok((target, None, None));
+        }
+    };
+    let (container, pid) = docker::find(name)?;
+    let name = &container.name;
+    let target = linux::Target::open(pid).map_err(|error| match error {
+        OpenError::Refused => error.message(name, with_sudo),
+        _ => docker::not_running(name),
+    })?;
+    let group = ControlGroup::of(&target, &container.id).map_err(|why| match why {
+        NoContainer::Elsewhere => format!("{name} does not run directly on this computer."),
+        NoContainer::Version1 => {
+            "Containers need cgroup v2, which this system does not use.".into()
+        }
+    })?;
+    Ok((target, Some(container), Some(group)))
+}
+
 impl Session<'_> {
     fn new(
-        target: linux::Target,
+        name: String,
+        tree: Tree,
         signals: &Signals,
         output: Output,
         interval_ms: u64,
         duration_ms: Option<u64>,
     ) -> Session<'_> {
         Session {
-            tree: Tree::new(target),
+            name,
+            tree,
             signals,
             output,
             duration_ms: duration_ms.unwrap_or(u64::MAX),
@@ -441,12 +494,14 @@ impl Session<'_> {
             weighings: Pace::new(REST_AFTER_WEIGHING),
             start: now(),
             taken: 0,
+            announced_kills: None,
+            is_group_gone: false,
         }
     }
 
     fn begin(&mut self) -> Result<(), Ending> {
-        let pid = self.tree.chosen().pid;
-        let not_observed = |why: &str| Ending::NotBegun(NOT_OBSERVED, format!("{pid} {why}."));
+        let name = self.name.clone();
+        let not_observed = |why: &str| Ending::NotBegun(NOT_OBSERVED, format!("{name} {why}."));
         self.start = now();
         let sample = self.take(self.start);
         // The recording begins when this sample is accepted, so this is the
@@ -459,7 +514,7 @@ impl Session<'_> {
             Gone::Unknown => not_observed("could not be confirmed as the one that was opened"),
             Gone::Refused => {
                 let with_sudo = matches!(self.output, Output::There(_));
-                let line = OpenError::Refused.message(pid, with_sudo);
+                let line = OpenError::Refused.message(&name, with_sudo);
                 Ending::NotBegun(NOT_OBSERVED, line)
             }
         })?;
@@ -518,16 +573,27 @@ impl Session<'_> {
                 fds.push(PollFd::new(connection.socket(), PollFlags::IN));
             }
         }
+        let group = self.tree.container().filter(|_| !self.is_group_gone);
+        let events = group.and_then(ControlGroup::events);
+        fds.extend(events.map(|events| PollFd::new(events, PollFlags::PRI)));
         match poll(&mut fds, Timespec::try_from(wait).ok().as_ref()) {
-            Ok(_) | Err(Errno::INTR) => Ok(()),
-            Err(error) => Err(Ending::Stop(Stop {
-                detail: Some(format!("cannot wait for the next sample: {error}")),
-                ..because(StopReason::AnalyzerError)
-            })),
+            Ok(0) | Err(Errno::INTR) => {}
+            // If a kill ends the container, its count is soon gone as well.
+            Ok(_) => match group.map(ControlGroup::oom_kills) {
+                Some(Reading::Missing { .. }) => self.is_group_gone = true,
+                count => self.announced_kills = count,
+            },
+            Err(error) => {
+                return Err(Ending::Stop(Stop {
+                    detail: Some(format!("cannot wait for the next sample: {error}")),
+                    ..because(StopReason::AnalyzerError)
+                }));
+            }
         }
+        Ok(())
     }
 
-    fn take(&mut self, at: Now) -> Result<Found, Gone> {
+    fn take(&mut self, at: Now) -> Result<tree::Found, Gone> {
         let (t_ms, interval_ms) = (at.ms_since(&self.start), self.schedule.interval_ms);
         let look = self.looks.is_due(t_ms, interval_ms);
         let weigh = self.weighings.is_due(t_ms, interval_ms);
@@ -550,7 +616,7 @@ impl Session<'_> {
         self.hand_over(at, sample)
     }
 
-    fn hand_over(&mut self, at: Now, found: Found) -> Result<(), Ending> {
+    fn hand_over(&mut self, at: Now, found: tree::Found) -> Result<(), Ending> {
         if !found.readings.belong_to(self.tree.chosen().start_ticks) {
             return Err(StopReason::IdentityLost.into());
         }
@@ -577,6 +643,10 @@ impl Session<'_> {
     }
 
     fn finish(mut self, ending: Ending) -> u8 {
+        // First of all, because the group soon ends with its main process.
+        let last_count = self.tree.container().map(ControlGroup::oom_kills);
+        let oom_kills = self.announced_kills.take().into_iter().chain(last_count);
+        let oom_kills = oom_kills.collect();
         let deadline = Instant::now() + split::SHUTDOWN_LIMIT;
         let at = now();
         let mut stop = match (ending, self.output) {
@@ -585,7 +655,7 @@ impl Session<'_> {
                 stop
             }
             (Ending::NotBegun(status, line), output) => {
-                report::say(&line);
+                report::print_error(&line);
                 return match output {
                     Output::Here(_) => status,
                     Output::There(connection) => connection.cancel(status, deadline, self.signals),
@@ -605,6 +675,7 @@ impl Session<'_> {
             taken: self.taken,
             skipped: self.schedule.skipped,
             dropped: 0,
+            oom_kills,
             collector: None,
         };
         match self.output {
@@ -675,6 +746,7 @@ impl Writer {
                     ticks_per_second,
                     cpu_resolution_percent: report::cpu_resolution(ticks_per_second, interval_ms),
                 },
+                container: start.container,
                 gpu: Gpu::default(),
             },
             store,
@@ -761,7 +833,7 @@ impl Writer {
         let is_due = self
             .recorder
             .sample(sample)
-            .map_err(|_| "a sample belongs to another process.".to_string())?;
+            .map_err(|_| "A sample belongs to another process.".to_string())?;
         self.collector = taken.collector;
         if !is_due {
             return Ok(());
@@ -770,7 +842,7 @@ impl Writer {
             if is_first && !matches!(failure, Failure::NotSynced(_)) {
                 let why = self.explain(&failure);
                 let remedy = "Choose another place with --output FILE.";
-                return Err(format!("no report could be created: {why} {remedy}"));
+                return Err(format!("No report could be created: {why} {remedy}"));
             }
             self.warn_about_checkpoint(&failure);
         }
@@ -887,6 +959,9 @@ impl Writer {
             Some(closing) => {
                 let at_ms = closing.at.ms_since(&start);
                 self.recorder.skipped = closing.skipped;
+                for count in closing.oom_kills {
+                    self.recorder.count_kills(count);
+                }
                 self.collector = closing.collector;
                 End {
                     at_ms,
@@ -1039,7 +1114,7 @@ pub mod tests {
 
     pub fn options(output: PathBuf) -> Options {
         Options {
-            pid: 42,
+            which: Which::Process(42),
             duration_ms: None,
             interval_ms: 100,
             label: None,
@@ -1054,6 +1129,7 @@ pub mod tests {
             pid: target.pid,
             start_ticks: target.start_ticks,
             control_group: target.control_group(),
+            container: None,
             system: linux::System::read().unwrap(),
         }
     }
@@ -1066,7 +1142,8 @@ pub mod tests {
         let writer = Writer::new(options(fake.path.join(name)), start(&target), None);
         let output = Output::Here(Box::new(writer.unwrap()));
         let signals = Box::leak(Box::new(no_signals()));
-        let mut session = Session::new(target, signals, output, 100, None);
+        let tree = Tree::new(target, None);
+        let mut session = Session::new("42".into(), tree, signals, output, 100, None);
         match session.begin() {
             Ok(()) => Ok(session),
             Err(Ending::NotBegun(status, line)) => Err((status, line)),

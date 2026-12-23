@@ -283,6 +283,15 @@ pub struct Part {
     pub gpu: Option<[u64; 2]>,
 }
 
+/// What applies to a container as a whole.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Limits {
+    pub memory_limit_bytes: Reading<Option<u64>>,
+    pub cpu_limit_percent: Reading<Option<f64>>,
+    /// Processes killed for lack of memory.
+    pub oom_kills: Reading<u64>,
+}
+
 /// What a sample says about the chosen process and its descendants.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Group {
@@ -294,6 +303,9 @@ pub struct Group {
     /// Work of a process that was left out has just moved into the counters.
     pub breaks_rates: bool,
     pub is_pss: bool,
+    /// Only for a container. Its CPU time and memory do not come from its
+    /// processes.
+    pub limits: Option<Limits>,
 }
 
 #[derive(Clone, Debug)]
@@ -609,6 +621,9 @@ pub struct Recorder {
     processes: BTreeMap<(u32, u64), Process>,
     pub left_out: u64,
     pub pss_from_ms: Option<u64>,
+    pub limits: Option<Limits>,
+    /// The first and the latest count of kills in a container.
+    kills: Option<(u64, u64)>,
     pub name: Option<String>,
     pub exe: Option<Exe>,
     pub name_stat: Stat,
@@ -643,6 +658,8 @@ impl Recorder {
             processes: BTreeMap::new(),
             left_out: 0,
             pss_from_ms: None,
+            limits: None,
+            kills: None,
             name: None,
             exe: None,
             name_stat: Stat::default(),
@@ -707,7 +724,8 @@ impl Recorder {
         self.left_out = self.left_out.max(group.left_out);
         let before = LISTED.map(|metric| self.track(metric).total.weight);
         for metric in METRICS {
-            if group.breaks_rates && metric.is_work() {
+            let is_whole = metric == Metric::Cpu && group.limits.is_some();
+            if group.breaks_rates && metric.is_work() && !is_whole {
                 self.tracks[metric as usize].rate_base = None;
             }
             let reading = &readings.values[metric as usize];
@@ -715,6 +733,10 @@ impl Recorder {
             self.add_memory(metric, reading, t_ms);
         }
         self.add_parts(&group.parts, &readings.values, before, t_ms);
+        if let Some(limits) = group.limits {
+            self.count_kills(limits.oom_kills.clone());
+            self.limits = Some(limits);
+        }
 
         if self.recent.len() == RECENT {
             self.recent.pop_front();
@@ -729,6 +751,32 @@ impl Recorder {
         let due = t_ms / CHECKPOINT_MS + 1 > self.checkpoints;
         self.checkpoints = t_ms / CHECKPOINT_MS + 1;
         Ok(due)
+    }
+
+    pub fn count_kills(&mut self, count: Reading<u64>) {
+        if let Reading::Value(count) = count {
+            let first = self.kills.map_or(count, |(first, _)| first);
+            self.kills = Some((first, count));
+        }
+        if let Some(limits) = &mut self.limits {
+            limits.oom_kills = count;
+        }
+    }
+
+    /// Kills in the container during the recording.
+    pub fn oom_kills(&self) -> Reading<u64> {
+        let latest = self.limits.as_ref().map(|limits| &limits.oom_kills);
+        let reason = latest.and_then(Reading::reason);
+        match self
+            .kills
+            .map(|(first, latest)| latest.saturating_sub(first))
+        {
+            // More may have been killed since the latest count.
+            None | Some(0) if reason.is_some() => {
+                Reading::missing(reason.unwrap_or(Reason::Failed))
+            }
+            kills => Reading::Value(kills.unwrap_or(0)),
+        }
     }
 
     pub fn close(&mut self, taken: Option<u64>) {
@@ -762,8 +810,17 @@ impl Recorder {
         for (i, metric) in LISTED.into_iter().enumerate() {
             let weight = self.track(metric).total.weight - before[i];
             let total = &totals[metric as usize];
+            // The memory of a container is read more often than that of its
+            // processes.
+            let is_held = metric == Metric::Memory && parts.iter().all(|p| p.memory.is_none());
             for process in self.processes.values_mut() {
                 match total.reason() {
+                    None if is_held => {
+                        if process.last_ms < t_ms {
+                            process.shares[i].latest = 0.0;
+                        }
+                        process.shares[i].weighted += process.shares[i].latest * weight;
+                    }
                     Some(Reason::NotDue) => {
                         process.shares[i].weighted += process.shares[i].latest * weight;
                     }
@@ -772,7 +829,7 @@ impl Recorder {
                     None => process.shares[i].latest = 0.0,
                 }
             }
-            if total.value().is_none() {
+            if total.value().is_none() || is_held {
                 continue;
             }
             for part in parts {
@@ -846,7 +903,9 @@ impl Recorder {
         std::array::from_fn(|i| {
             let whole = self.track(LISTED[i]).total.weight;
             let share = process.shares[i];
-            let mean = (whole > 0.0).then(|| share.weighted / whole);
+            // It can have ended before its memory was read.
+            let is_known = LISTED[i] != Metric::Memory || share.max.is_some();
+            let mean = (whole > 0.0 && is_known).then(|| share.weighted / whole);
             (mean, share.max.or(mean))
         })
     }
@@ -1482,6 +1541,88 @@ pub mod tests {
         let found = r.processes(42);
         assert_eq!(means(&r, found[0])[1], Some(120.0));
         assert_eq!(means(&r, found[1])[1], Some(40.0));
+    }
+
+    pub fn limits(oom_kills: Reading<u64>) -> Limits {
+        Limits {
+            memory_limit_bytes: Value(Some(512 * MIB)),
+            cpu_limit_percent: Value(Some(200.0)),
+            oom_kills,
+        }
+    }
+
+    /// Its memory is known in every sample, and that of its processes only if
+    /// they are weighed.
+    pub fn add_container(r: &mut Recorder, cpu: u64, memory: u64, parts: Vec<Part>, kills: u64) {
+        let mut sample = sample(r.taken + 1, r.taken * 1000);
+        let mut set = |metric: Metric, value| sample.readings.values[metric as usize] = value;
+        set(Metric::Processes, Value(parts.len() as u64));
+        set(Metric::Cpu, Value(cpu));
+        set(Metric::Memory, Value(memory));
+        sample.group.parts = parts;
+        sample.group.limits = Some(limits(Value(kills)));
+        sample.group.breaks_rates = true;
+        r.sample(sample).unwrap();
+    }
+
+    pub fn not_weighed(part: Part) -> Part {
+        Part {
+            memory: None,
+            ..part
+        }
+    }
+
+    #[test]
+    fn a_share_of_a_container_lasts_until_the_next_weighing() {
+        let mut r = recorder();
+        let children = || vec![part(42, 7, 0, 100), part(43, 8, 0, 50)];
+        add_container(&mut r, 0, 200, children(), 0);
+        let mut parts: Vec<_> = children().into_iter().map(not_weighed).collect();
+        add_container(&mut r, 0, 300, parts.clone(), 0);
+        // One ends, and another one ends before it is weighed.
+        parts[1].pid = 44;
+        add_container(&mut r, 0, 300, parts.clone(), 0);
+        parts.pop();
+        add_container(&mut r, 0, 200, parts, 0);
+        add_container(&mut r, 0, 250, vec![part(42, 7, 0, 200)], 0);
+        assert_eq!(r.track(Metric::Memory).total.mean(), Some(250.0));
+        let memory = |pid| {
+            let found = r.processes(42);
+            means(&r, found.iter().find(|p| p.pid == pid).unwrap())[1]
+        };
+        assert_eq!(memory(42), Some(120.0));
+        assert_eq!(memory(43), Some(20.0));
+        assert_eq!(memory(44), None);
+    }
+
+    #[test]
+    fn the_cpu_rate_of_a_container_has_no_breaks() {
+        let mut r = recorder();
+        for cpu in [500, 550, 650] {
+            add_container(&mut r, cpu, 0, vec![part(42, 7, 0, 0)], 0);
+        }
+        assert_eq!(r.track(Metric::Cpu).total.mean(), Some(75.0));
+        assert_eq!(r.track(Metric::WriteBytes).total.mean(), None);
+    }
+
+    #[test]
+    fn only_kills_during_the_recording_count() {
+        let mut r = recorder();
+        let failed = || Reading::missing(Reason::Failed);
+        for (kills, expected) in [(3, 0), (3, 0), (5, 2)] {
+            add_container(&mut r, 0, 0, Vec::new(), kills);
+            assert_eq!(r.oom_kills(), Value(expected));
+        }
+        r.count_kills(Value(6));
+        assert_eq!(r.oom_kills(), Value(3));
+        // The group can be gone at the end. What was counted remains true.
+        r.count_kills(failed());
+        assert_eq!(r.oom_kills(), Value(3));
+
+        let mut r = recorder();
+        add_container(&mut r, 0, 0, Vec::new(), 3);
+        r.count_kills(failed());
+        assert_eq!(r.oom_kills(), failed());
     }
 
     #[test]

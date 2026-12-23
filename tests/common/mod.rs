@@ -158,7 +158,7 @@ impl Home {
         command.arg(pid.to_string()).args(args);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         change(&mut command);
-        Recording(Some(command.spawn().unwrap()))
+        Recording::new(&mut command)
     }
 }
 
@@ -214,6 +214,10 @@ pub fn read_json(path: &Path) -> Value {
 pub struct Recording(Option<Child>);
 
 impl Recording {
+    pub fn new(command: &mut Command) -> Recording {
+        Recording(Some(command.spawn().unwrap()))
+    }
+
     pub fn child(&self) -> &Child {
         self.0.as_ref().unwrap()
     }
