@@ -21,7 +21,7 @@ use crate::timeline::{Reading, Reason};
 use nvml::{Code, Library};
 
 pub const READER: &str = "pa-gpu";
-pub const PERIOD_MS: u64 = 1000;
+const PERIOD_MS: u64 = 1000;
 /// Looking back for a shorter time gives empty answers for a busy program.
 const LOOK_BACK_US: u64 = 1_000_000;
 const START_LIMIT: Duration = Duration::from_secs(1);

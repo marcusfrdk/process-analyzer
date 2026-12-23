@@ -569,14 +569,15 @@ mod tests {
         .unwrap();
         let mut messages = vec![Message::Start(Box::new(start(target)))];
         for number in 1..=3 {
+            let (readings, look) = target.sample(number == 1).unwrap();
             messages.push(Message::Sample(Box::new(Taken {
                 number,
                 at,
                 skipped: 0,
                 late: number - 1,
-                readings: target.sample().unwrap(),
+                readings,
                 children: (number == 1).then(|| target.children()),
-                graphics: (number == 1).then(|| target.graphics()),
+                graphics: look.map(|look| look.graphics),
                 collector: None,
             })));
             at = at.later(100);

@@ -75,6 +75,10 @@ pub enum Metric {
     Threads,
     Descriptors,
     DescriptorLimit,
+    Files,
+    Sockets,
+    Pipes,
+    OtherDescriptors,
     ReadBytes,
     WriteBytes,
     CancelledWriteBytes,
@@ -84,7 +88,7 @@ pub enum Metric {
     GpuMemory,
 }
 
-pub const METRICS: [Metric; 15] = [
+pub const METRICS: [Metric; 19] = [
     Metric::Cpu,
     Metric::ChildrenCpu,
     Metric::Rss,
@@ -93,6 +97,10 @@ pub const METRICS: [Metric; 15] = [
     Metric::Threads,
     Metric::Descriptors,
     Metric::DescriptorLimit,
+    Metric::Files,
+    Metric::Sockets,
+    Metric::Pipes,
+    Metric::OtherDescriptors,
     Metric::ReadBytes,
     Metric::WriteBytes,
     Metric::CancelledWriteBytes,
@@ -100,6 +108,14 @@ pub const METRICS: [Metric; 15] = [
     Metric::HostOomKills,
     Metric::Gpu,
     Metric::GpuMemory,
+];
+
+/// What the open descriptors are.
+pub const KINDS: [Metric; 4] = [
+    Metric::Files,
+    Metric::Sockets,
+    Metric::Pipes,
+    Metric::OtherDescriptors,
 ];
 
 pub type Values = [Reading<u64>; METRICS.len()];
@@ -115,6 +131,10 @@ impl Metric {
             Metric::Threads => "threads",
             Metric::Descriptors => "descriptors",
             Metric::DescriptorLimit => "descriptor_soft_limit",
+            Metric::Files => "files",
+            Metric::Sockets => "sockets",
+            Metric::Pipes => "pipes",
+            Metric::OtherDescriptors => "other_descriptors",
             Metric::ReadBytes => "read_bytes",
             Metric::WriteBytes => "write_bytes",
             Metric::CancelledWriteBytes => "cancelled_write_bytes",
@@ -141,7 +161,11 @@ impl Metric {
         match self {
             Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => "stat",
             Metric::Rss | Metric::Swap | Metric::PeakRss => "status",
-            Metric::Descriptors => "fd",
+            Metric::Descriptors
+            | Metric::Files
+            | Metric::Sockets
+            | Metric::Pipes
+            | Metric::OtherDescriptors => "fd",
             Metric::DescriptorLimit => "limits",
             Metric::ReadBytes | Metric::WriteBytes | Metric::CancelledWriteBytes => "io",
             Metric::HostAvailable => "meminfo",
@@ -166,8 +190,9 @@ impl Metric {
         matches!(self, Metric::HostAvailable | Metric::HostOomKills)
     }
 
-    pub fn is_gpu(self) -> bool {
-        matches!(self, Metric::Gpu | Metric::GpuMemory)
+    /// Whether samples can come without a reading of it.
+    pub fn is_occasional(self) -> bool {
+        KINDS.contains(&self) || matches!(self, Metric::Gpu | Metric::GpuMemory)
     }
 
     pub fn is_basic(self) -> bool {
@@ -570,7 +595,7 @@ impl Recorder {
 
     pub fn was_due(&self, metric: Metric) -> bool {
         let total = &self.track(metric).total;
-        !metric.is_gpu() || total.n > 0 || !total.missing().is_empty()
+        !metric.is_occasional() || total.n > 0 || !total.missing().is_empty()
     }
 
     pub fn sample(&mut self, sample: Sample) -> Result<bool, IdentityLost> {
@@ -884,8 +909,9 @@ pub mod tests {
 
     pub fn sample(seq: u64, t_ms: u64) -> Sample {
         let mut values = [const { Value(0) }; METRICS.len()];
-        values[Metric::Gpu as usize] = Reading::missing(Reason::NotDue);
-        values[Metric::GpuMemory as usize] = Reading::missing(Reason::NotDue);
+        for metric in METRICS.into_iter().filter(|metric| metric.is_occasional()) {
+            values[metric as usize] = Reading::missing(Reason::NotDue);
+        }
         Sample {
             seq,
             t_ms,

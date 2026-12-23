@@ -104,7 +104,11 @@ fn a_card_that_is_opened_later_is_noticed_soon() {
     let home = Home::new("later");
     let cards = Cards::new(&home);
     let card = home.0.join("nvidia0");
-    let script = format!("echo ready; read x; exec 5<'{}'; read x", card.display());
+    // The number of descriptors stays the same.
+    let script = format!(
+        "exec 5</dev/null; echo ready; read x; exec 5<'{}'; read x",
+        card.display()
+    );
     let mut target = Target::shell(&script);
     let behave = cards.behave("", target.id());
     let recording = home.start_unchecked(target.id(), &FAST, behave);

@@ -787,12 +787,16 @@ fn plural(count: u64, one: &str, many: &str) -> String {
 }
 
 type RowKind = (&'static str, Metric, fn(f64) -> String);
-const ROWS: [RowKind; 9] = [
+const ROWS: [RowKind; 13] = [
     ("CPU", Metric::Cpu, percent),
     ("Memory", Metric::Rss, bytes),
     ("Swap", Metric::Swap, bytes),
     ("Threads", Metric::Threads, count),
     ("Descriptors", Metric::Descriptors, count),
+    ("  Files", Metric::Files, count),
+    ("  Sockets", Metric::Sockets, count),
+    ("  Pipes", Metric::Pipes, count),
+    ("  Other", Metric::OtherDescriptors, count),
     ("Read", Metric::ReadBytes, rate),
     ("Write", Metric::WriteBytes, rate),
     ("GPU", Metric::Gpu, percent),
@@ -914,7 +918,7 @@ enum Step {
 
 impl Step {
     fn new(metric: Metric, readings: u64, has_missing: bool, highest: Option<f64>) -> Step {
-        match metric.is_gpu() && readings == 0 && !has_missing {
+        match metric.is_occasional() && readings == 0 && !has_missing {
             true => Step::NotDue,
             false => Step::Read(highest),
         }
@@ -1534,9 +1538,12 @@ pub mod tests {
         ] {
             assert!(json.pointer(&format!("/{part}")).is_some(), "{part}");
         }
-        let gpu = serde_json::to_value(build(&with_gpu(), None)).unwrap();
+        let occasional = serde_json::to_value(build(&once_per_second(), None)).unwrap();
         for metric in METRICS {
-            let json = if metric.is_gpu() { &gpu } else { &json };
+            let json = match metric.is_occasional() {
+                true => &occasional,
+                false => &json,
+            };
             let totals = match metric {
                 Metric::ChildrenCpu => json["children"]["collected_cpu"].clone(),
                 _ if metric.is_host() => json["host"]["totals"][metric.name()].clone(),
@@ -1655,6 +1662,10 @@ pub mod tests {
             set(Metric::Cpu, cpu);
             set(Metric::Descriptors, fds);
             set(Metric::DescriptorLimit, 1024);
+            set(Metric::Files, 1);
+            set(Metric::Sockets, seq);
+            set(Metric::Pipes, 0);
+            set(Metric::OtherDescriptors, 4 - seq);
             set(Metric::Gpu, 0);
             set(Metric::GpuMemory, 0);
             sample.readings.values[Metric::Swap as usize] = Reading::missing(Reason::Unsupported);
@@ -1671,6 +1682,10 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
   Swap               n/a        n/a        n/a
   Threads              0          0          0
   Descriptors          5          5          5  soft limit 1,024
+    Files              1          1          1
+    Sockets          2.5          4          4  ▃▅▇█
+    Pipes              0          0          0
+    Other            1.5          3          0  █▆▃▁
   Read                 0          0          0
   Write                0          0          0
   GPU                 0%         0%         0%
@@ -1689,7 +1704,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let text = print(&panel(&recorder, &facts, 2_500, 77));
         let labels: Vec<_> = text.lines().skip(2).map(|line| &line[2..13]).collect();
         let labels: Vec<_> = labels.iter().map(|label| label.trim()).collect();
-        assert_eq!(labels, ROWS.map(|(label, ..)| label));
+        assert_eq!(labels, ROWS.map(|(label, ..)| label.trim()));
         assert!(text.lines().next().unwrap().starts_with("target 42 "));
         assert!(text.lines().next().unwrap().ends_with(" 0:00:02"));
         assert_eq!(row(&text, "Memory"), "Memory         4.0 MiB  ▃·█");
@@ -1706,8 +1721,8 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         assert_eq!(row(&text, "CPU"), "CPU                n/a  ·█·");
     }
 
-    /// Every 100 ms for 2.5 s, with a GPU reading once per second.
-    fn with_gpu() -> Recorder {
+    /// Samples every 100 ms for 2.5 s, where some metrics are read once per second.
+    fn once_per_second() -> Recorder {
         let mut recorder = Recorder::new(7, 100, 100);
         for number in 0..25 {
             let mut sample = sample(number + 1, number * 100);
@@ -1722,6 +1737,9 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             }
             if let 1 | 11 | 21 = number {
                 set(Metric::GpuMemory, Reading::Value(768 << 20));
+                for kind in crate::timeline::KINDS {
+                    set(kind, Reading::Value(number));
+                }
             }
             recorder.sample(sample).unwrap();
         }
@@ -1730,7 +1748,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
 
     #[test]
     fn a_chart_step_without_a_due_reading_looks_like_the_one_before() {
-        let recorder = with_gpu();
+        let recorder = once_per_second();
         let text = summary(&build(&recorder, Some((StopReason::Duration, None))));
         let expected = "
   GPU                75%       100%       100%  ·▅▅▅▅▅▅▅▅▅▅██████████····
@@ -1738,6 +1756,8 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
 
   1 gap, ";
         assert!(text.contains(expected), "{text}");
+        let expected = "Sockets           11         21         21  ·▁▁▁▁▁▁▁▁▁▁▅▅▅▅▅▅▅▅▅▅████";
+        assert_eq!(row(&text, "Sockets"), expected);
 
         let text = print(&panel(&recorder, &facts(), 2_400, 77));
         assert_eq!(row(&text, "GPU memory"), "GPU memory     768 MiB");
@@ -1768,16 +1788,16 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
     }
 
     #[test]
-    fn a_report_from_before_the_gpu_still_opens() {
+    fn a_report_from_before_the_later_rows_still_opens() {
         let report = build(&recorder_with_one_sample(), None);
         let mut json = serde_json::to_value(&report).unwrap();
         json.as_object_mut().unwrap().remove("gpu").unwrap();
-        assert!(!json.to_string().contains("gpu"));
+        assert!(!json.to_string().contains("gpu") && !json.to_string().contains("sockets"));
         let opened = Report::parse(json.to_string().as_bytes()).unwrap();
         assert!(opened.gpu.is_none());
         let text = summary(&opened);
         assert_eq!(text, summary(&report));
-        for label in ["GPU  ", "GPU memory"] {
+        for label in ["Files", "Sockets", "Pipes", "Other", "GPU  ", "GPU memory"] {
             assert!(row(&text, label).ends_with(" n/a        n/a        n/a"));
         }
         assert_eq!(serde_json::to_value(&opened).unwrap(), json);
@@ -1810,6 +1830,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             for metric in METRICS {
                 let step = match metric {
                     Metric::Threads | Metric::Descriptors => seq * 3_000,
+                    _ if crate::timeline::KINDS.contains(&metric) => seq * 3_000,
                     Metric::DescriptorLimit => 1024,
                     Metric::Gpu => seq,
                     _ => seq * seq * 77_777,
@@ -1840,7 +1861,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
                 ] {
                     let figure = show(figure.unwrap().0);
                     assert!(
-                        row(&text, label).contains(&figure),
+                        row(&text, label.trim()).contains(&figure),
                         "{columns}: {figure}\n{text}"
                     );
                 }

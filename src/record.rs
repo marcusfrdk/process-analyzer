@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::gpu::{self, Device, Figures};
-use crate::linux::{self, Exit, Gone, Liveness, NoExit, OpenError};
+use crate::linux::{self, Exit, Gone, Liveness, Look, NoExit, OpenError};
 use crate::report::{
     self, Analyzer, End, Facts, Figure, Gpu, Line, Report, Settings, Stop, StopReason, Target, Use,
     Utc,
@@ -30,7 +30,8 @@ pub const USAGE: u8 = 2;
 pub const NOT_OBSERVED: u8 = 3;
 
 const CHECK_MS: u64 = 30_000;
-/// Keeps looking through many descriptors below 0.1% of one CPU.
+const LOOK_MS: u64 = 1000;
+/// Keeps looking at many descriptors below 0.1% of one CPU.
 const REST_AFTER_LOOK: u64 = 1000;
 const EXIT_CAUSE_WAIT: Duration = Duration::from_secs(2);
 const EXIT_CAUSE_STEP: Duration = Duration::from_millis(20);
@@ -168,6 +169,8 @@ struct Schedule {
     next: u64,
     skipped: u64,
     late: u64,
+    next_look_ms: u64,
+    rested_ms: u64,
 }
 
 fn planned_ms(t_ms: u64, interval_ms: u64) -> u64 {
@@ -181,11 +184,22 @@ impl Schedule {
             next: 0,
             skipped: 0,
             late: 0,
+            next_look_ms: 0,
+            rested_ms: 0,
         }
     }
 
     fn due_ms(&self) -> u64 {
         self.next.saturating_mul(self.interval_ms)
+    }
+
+    fn wants_look(&self, t_ms: u64) -> bool {
+        planned_ms(t_ms, self.interval_ms) >= self.next_look_ms && t_ms >= self.rested_ms
+    }
+
+    fn looked(&mut self, t_ms: u64, cpu_us: u64) {
+        self.next_look_ms = planned_ms(t_ms, self.interval_ms) + LOOK_MS;
+        self.rested_ms = t_ms + cpu_us * REST_AFTER_LOOK / 1000;
     }
 
     /// A sample that is late by more than half an interval would crowd the next
@@ -288,7 +302,7 @@ pub struct Taken {
     pub late: u64,
     pub readings: Readings,
     pub children: Option<Reading<Running>>,
-    /// Present once per second, unless it is unknown at the moment.
+    /// Present if the sample looked at each descriptor.
     pub graphics: Option<Reading<Device>>,
     pub collector: Option<Use>,
 }
@@ -334,13 +348,6 @@ enum Output {
     There(Connection),
 }
 
-struct Graphics {
-    found: Reading<Device>,
-    descriptors: Reading<u64>,
-    next_ms: u64,
-    next_look_ms: u64,
-}
-
 struct Session<'a> {
     target: linux::Target,
     signals: &'a Signals,
@@ -350,7 +357,6 @@ struct Session<'a> {
     start: Now,
     taken: u64,
     next_check_ms: u64,
-    graphics: Graphics,
 }
 
 pub fn run(options: Options, user: Option<User>) -> u8 {
@@ -414,12 +420,6 @@ impl Session<'_> {
             start: now(),
             taken: 0,
             next_check_ms: 0,
-            graphics: Graphics {
-                found: Reading::missing(Reason::Failed),
-                descriptors: Reading::missing(Reason::Failed),
-                next_ms: 0,
-                next_look_ms: 0,
-            },
         }
     }
 
@@ -427,13 +427,13 @@ impl Session<'_> {
         let pid = self.target.pid;
         let not_observed = |why: &str| Ending::NotBegun(NOT_OBSERVED, format!("{pid} {why}."));
         self.start = now();
-        let readings = self.target.sample();
+        let sample = self.target.sample(true);
         // The recording begins when this sample is accepted, so this is the
         // last moment at which a stop request leaves no report.
         if self.signals.stop().is_some() {
             return Err(stopped_too_early());
         }
-        let readings = readings.map_err(|gone| match gone {
+        let sample = sample.map_err(|gone| match gone {
             Gone::Exited => not_observed("exited before the first sample was complete"),
             Gone::Unknown => not_observed("could not be confirmed as the one that was opened"),
             Gone::Refused => {
@@ -443,7 +443,7 @@ impl Session<'_> {
             }
         })?;
         self.schedule.take(0);
-        self.hand_over(self.start, readings)
+        self.hand_over(self.start, sample)
             .map_err(|ending| match ending {
                 Ending::Stop(_) => not_observed("is no longer the one that was opened"),
                 other => other,
@@ -507,28 +507,33 @@ impl Session<'_> {
     }
 
     fn sample(&mut self, at: Now) -> Result<(), Ending> {
-        let readings = self.target.sample().map_err(|gone| match gone {
+        let look = self.schedule.wants_look(at.ms_since(&self.start));
+        let sample = self.target.sample(look).map_err(|gone| match gone {
             Gone::Exited => StopReason::TargetExited,
             Gone::Unknown => StopReason::IdentityLost,
             Gone::Refused => StopReason::AccessLost,
         })?;
-        self.hand_over(at, readings)
+        self.hand_over(at, sample)
     }
 
-    fn hand_over(&mut self, at: Now, readings: Readings) -> Result<(), Ending> {
+    fn hand_over(
+        &mut self,
+        at: Now,
+        (readings, look): (Readings, Option<Look>),
+    ) -> Result<(), Ending> {
         if !readings.belong_to(self.target.start_ticks) {
             return Err(StopReason::IdentityLost.into());
         }
         self.taken += 1;
         let t_ms = at.ms_since(&self.start);
-        let is_check = t_ms >= self.next_check_ms;
         let mut children = None;
-        if is_check {
+        if t_ms >= self.next_check_ms {
             self.next_check_ms = (t_ms / CHECK_MS + 1) * CHECK_MS;
             children = self.children();
         }
-        let descriptors = &readings.values[Metric::Descriptors as usize];
-        let graphics = self.graphics(t_ms, descriptors, is_check);
+        if let Some(look) = &look {
+            self.schedule.looked(t_ms, look.cpu_us);
+        }
         let mut taken = Taken {
             number: self.taken,
             at,
@@ -536,7 +541,7 @@ impl Session<'_> {
             late: self.schedule.late,
             readings,
             children,
-            graphics,
+            graphics: look.map(|look| look.graphics),
             collector: None,
         };
         match &mut self.output {
@@ -548,42 +553,6 @@ impl Session<'_> {
                 connection.take(taken).map_err(Ending::Broken)
             }
         }
-    }
-
-    /// Opening a graphics device takes several descriptors, so as long as their
-    /// number stays the same, the last answer still holds.
-    fn graphics(
-        &mut self,
-        t_ms: u64,
-        descriptors: &Reading<u64>,
-        is_check: bool,
-    ) -> Option<Reading<Device>> {
-        let planned_ms = planned_ms(t_ms, self.schedule.interval_ms);
-        let known = &mut self.graphics;
-        if planned_ms < known.next_ms && !is_check {
-            return None;
-        }
-        known.next_ms = planned_ms + gpu::PERIOD_MS;
-        if known.found == Reading::Value(Device::Nvidia) {
-            return Some(known.found.clone());
-        }
-        // An ended main thread takes the list along, but not the open devices.
-        if let Some(reason) = descriptors.reason() {
-            return Some(Reading::missing(reason));
-        }
-        let is_known = known.found.value().is_some() && known.descriptors == *descriptors;
-        if is_check || !is_known {
-            if t_ms < known.next_look_ms && !is_check {
-                return None;
-            }
-            let start = Instant::now();
-            known.found = self.target.graphics();
-            known.descriptors = descriptors.clone();
-            let took_ms = start.elapsed().as_micros() as u64 / 1000;
-            known.next_look_ms = t_ms + took_ms * REST_AFTER_LOOK;
-        }
-        let found = known.found.clone();
-        (self.target.liveness() == Liveness::Alive).then_some(found)
     }
 
     fn children(&self) -> Option<Reading<Running>> {
@@ -1000,6 +969,29 @@ pub mod tests {
         assert_eq!(schedule.skipped, 7);
         schedule.finish(12_500);
         assert_eq!(schedule.skipped, 7);
+    }
+
+    #[test]
+    fn a_look_is_followed_by_a_rest() {
+        let looks = |interval_ms: u64, cpu_us: u64| {
+            let mut schedule = Schedule::new(interval_ms);
+            let mut looks = Vec::new();
+            for number in 0..=12_000 / interval_ms {
+                // Every other sample comes a little late.
+                let t_ms = number * interval_ms + number % 2 * 7;
+                if schedule.wants_look(t_ms) {
+                    schedule.looked(t_ms, cpu_us);
+                    looks.push(number * interval_ms);
+                }
+            }
+            looks
+        };
+        let every = |step: usize| (0..=12_000).step_by(step).collect::<Vec<u64>>();
+        assert_eq!(looks(100, 400), every(1000));
+        assert_eq!(looks(1000, 400), every(1000));
+        assert_eq!(looks(5000, 400), every(5000));
+        assert_eq!(looks(1000, 5_000), [0, 5000, 11_000]);
+        assert_eq!(looks(100, 46_000), [0]);
     }
 
     #[test]

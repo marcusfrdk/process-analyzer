@@ -303,6 +303,11 @@ fn an_ended_main_thread_keeps_the_recording_going() {
             "{metric}"
         );
     }
+    for metric in ["files", "sockets", "pipes", "other_descriptors"] {
+        let totals = &report["totals"][metric];
+        assert_eq!(totals["n"], 0);
+        assert!(totals["missing"]["main_thread_exited"].is_u64());
+    }
     assert_eq!(
         report["target"]["exe"],
         json!({"missing": "main_thread_exited"})
@@ -528,13 +533,78 @@ fn a_replaced_report_is_left_alone() {
 }
 
 #[test]
+fn descriptors_are_counted_by_kind() {
+    let home = Home::new("kinds");
+    let mut target = Target::python(
+        "import os, select, socket\n\
+         os.closerange(3, 1000)\n\
+         null = os.open('/dev/null', os.O_RDWR); os.dup2(null, 2); os.close(null)\n\
+         files = [open('/dev/null') for _ in range(5)]\n\
+         folder, shared = os.open('/', 0), os.memfd_create('shared')\n\
+         sockets = [socket.socket() for _ in range(3)], socket.socketpair()\n\
+         pipe, other = os.pipe(), select.epoll()\n\
+         print('ready', flush=True); input()\n\
+         more = [socket.socket() for _ in range(50)]; input()",
+    );
+    let recording = home.start(target.id(), &FAST);
+    target.go_on();
+    std::thread::sleep(Duration::from_millis(2500));
+    let ended = recording.stop().expect(0);
+    let totals = &home.report()["totals"];
+    let ends = |metric: &str| ["first", "last"].map(|end| totals[metric][end]["value"].clone());
+    // Standard input and output are pipes, and errors go to a file.
+    for (metric, expected) in [
+        ("files", [8, 8]),
+        ("sockets", [5, 55]),
+        ("pipes", [4, 4]),
+        ("other_descriptors", [1, 1]),
+        ("descriptors", [18, 68]),
+    ] {
+        assert_eq!(ends(metric), expected, "{metric}");
+    }
+    let row = ended.out.lines().find(|line| line.contains("Sockets"));
+    assert!(row.unwrap().starts_with("    Sockets "), "{}", ended.out);
+}
+
+#[test]
+fn the_kinds_add_up_in_every_look() {
+    let home = Home::new("add-up");
+    let target = Target::python(
+        "import os, socket\n\
+         print('ready', flush=True)\n\
+         while True:\n\
+         \x20   kept = [socket.socket() for _ in range(20)] + [open('/dev/null') for _ in range(20)]\n\
+         \x20   for fd in os.pipe(): os.close(fd)\n\
+         \x20   for one in kept: one.close()",
+    );
+    let pid = target.id().to_string();
+    ended(home.run(&[&pid, "--interval", "100ms", "--duration", "3s"])).expect(0);
+    let report = home.report();
+    let samples = report["recent"].as_array().unwrap();
+    let looks: Vec<_> = samples.iter().filter(|s| s["files"].is_u64()).collect();
+    assert!((3..=4).contains(&looks.len()), "{}", looks.len());
+    for look in looks {
+        let count = |metric: &str| look[metric].as_u64().unwrap();
+        let kinds = ["files", "sockets", "pipes", "other_descriptors"];
+        assert_eq!(kinds.map(count).iter().sum::<u64>(), count("descriptors"));
+    }
+    assert_eq!(report["totals"]["files"]["missing"], json!({}));
+}
+
+#[test]
 fn private_details_of_the_target_are_never_stored() {
     let home = Home::new("private");
     let marker = "SECRETMARKER";
     let file = home.0.join(format!("file-{marker}"));
     fs::write(&file, marker).unwrap();
-    let script = format!("exec 9<'{}'; echo ready; read x", file.display());
-    let mut command = Command::new("sh");
+    let script = format!(
+        "import os, socket\n\
+         file, local = open('{}'), socket.socket(socket.AF_UNIX)\n\
+         local.bind('\\0{marker}' + str(os.getpid()))\n\
+         print('ready', flush=True); input()",
+        file.display()
+    );
+    let mut command = Command::new("python3");
     command
         .args(["-c", &script, &format!("argument-{marker}")])
         .env("VARIABLE", marker);
@@ -665,18 +735,24 @@ fn shown(name: &str, size: (u16, u16), args: &[&str], change: fn(&mut Command)) 
         change(command);
     });
     recording.end().expect(0);
-    // Everything was written already, so one read returns all of it.
-    let mut shown = vec![0; 1 << 16];
-    let length = window.read(&mut shown).unwrap();
-    String::from_utf8(shown[..length].to_vec()).unwrap()
+    let (mut shown, mut part) = (Vec::new(), [0; 4096]);
+    // Once nothing has it open, a terminal ends with an error.
+    while let Ok(length @ 1..) = window.read(&mut part) {
+        shown.extend(&part[..length]);
+    }
+    String::from_utf8(shown).unwrap()
 }
 
-const ROWS: [&str; 9] = [
+const ROWS: [&str; 13] = [
     "CPU",
     "Memory",
     "Swap",
     "Threads",
     "Descriptors",
+    "Files",
+    "Sockets",
+    "Pipes",
+    "Other",
     "Read",
     "Write",
     "GPU ",
@@ -689,8 +765,8 @@ fn the_panel_is_drawn_in_place_and_removed() {
     let draws: Vec<_> = written.split_inclusive("\x1b[J").collect();
     assert!(draws.len() > 4, "{written:?}");
     let panel = screen(&draws[..3].concat(), 90);
-    assert_eq!(panel.len(), 12, "{panel:#?}");
-    assert_eq!(panel[11], "", "the cursor has its own line");
+    assert_eq!(panel.len(), 16, "{panel:#?}");
+    assert_eq!(panel[15], "", "the cursor has its own line");
     assert!(panel[0].starts_with("my label  sh "), "{panel:#?}");
     assert!(panel[0].ends_with(" / 0:00:00"), "{panel:#?}");
     for (line, row) in panel[2..].iter().zip(ROWS) {
@@ -700,17 +776,17 @@ fn the_panel_is_drawn_in_place_and_removed() {
     let (before, path) = written.split_once("Saved /").unwrap();
     assert_eq!(path.matches('\n').count(), 1, "{path:?}");
     let end = summary_lines(before);
-    assert_eq!(end.len(), 13, "{end:#?}");
+    assert_eq!(end.len(), 17, "{end:#?}");
     assert!(end[0].starts_with("my label  sh ") && end[0].ends_with(" s"));
     for (line, row) in end[3..].iter().zip(ROWS) {
         assert!(line.trim_start().starts_with(row), "{end:#?}");
     }
-    assert_eq!(end[12], "");
+    assert_eq!(end[16], "");
 }
 
 #[test]
 fn a_low_terminal_shows_only_the_first_line() {
-    let written = shown("low", (90, 11), &[], |_| {});
+    let written = shown("low", (90, 15), &[], |_| {});
     let draws: Vec<_> = written.split_inclusive("\x1b[J").collect();
     let panel = screen(&draws[..3].concat(), 90);
     assert_eq!(panel.len(), 2, "{panel:#?}");
@@ -722,7 +798,7 @@ fn a_quiet_recording_has_no_panel() {
     let written = shown("quiet-terminal", (90, 30), &["--quiet"], |_| {});
     assert!(!written.contains("\x1b[K") && !written.contains("\x1b[J"));
     let (summary, _) = written.split_once("Saved /").unwrap();
-    assert_eq!(summary_lines(summary).len(), 13, "{summary:?}");
+    assert_eq!(summary_lines(summary).len(), 17, "{summary:?}");
 }
 
 #[test]
@@ -808,30 +884,6 @@ fn a_checkpoint_follows_every_30_seconds() {
     let opened = ended(home.run(&["report", "last"])).expect(0);
     assert!(opened.out.contains("\n  Interrupted, last saved "));
     assert_eq!(home.report(), second);
-}
-
-#[test]
-fn a_card_is_noticed_even_if_the_number_of_descriptors_stays_the_same() {
-    let home = Home::new("later-card");
-    let cards = Cards::new(&home);
-    let card = home.0.join("nvidia0");
-    let script = format!(
-        "exec 5</dev/null; echo ready; read x; exec 5<'{}'; read x",
-        card.display()
-    );
-    let mut target = Target::shell(&script);
-    let behave = cards.behave("", target.id());
-    let recording = home.start_unchecked(target.id(), &["--interval", "500ms"], behave);
-    home.await_report();
-    assert_eq!(home.report()["gpu"], json!({"used": false}));
-    target.go_on();
-    std::thread::sleep(Duration::from_secs(33));
-    recording.stop().expect(0);
-    let report = home.report();
-    assert_eq!(report["gpu"]["used"], true);
-    let highest = &report["totals"]["gpu_memory_bytes"]["max"];
-    assert!(highest["value"].as_u64().unwrap() > 0, "{highest}");
-    assert!(highest["at_ms"].as_u64().unwrap() > 30_000, "{highest}");
 }
 
 #[test]

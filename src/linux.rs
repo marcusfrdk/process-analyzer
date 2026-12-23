@@ -7,10 +7,14 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::time::ClockId;
 use serde::{Deserialize, Serialize};
 
 use crate::gpu::Device;
-use crate::timeline::{Child, Exe, METRICS, Metric, Reading, Readings, Reason, Running, Values};
+use crate::record::read_clock;
+use crate::timeline::{
+    Child, Exe, KINDS, METRICS, Metric, Reading, Readings, Reason, Running, Values,
+};
 
 /// From the kernel's `sched.h`.
 const PF_EXITING: u64 = 0x4;
@@ -55,6 +59,23 @@ fn reason(error: Errno) -> Reason {
         Errno::NOENT => Reason::Unsupported,
         _ => Reason::Failed,
     }
+}
+
+/// The place in `KINDS`. The kernel names shared memory like a path, too.
+fn kind(link: &[u8]) -> usize {
+    match link {
+        [b'/', ..] => 0,
+        _ if link.starts_with(b"socket:") => 1,
+        _ if link.starts_with(b"pipe:") => 2,
+        _ => 3,
+    }
+}
+
+/// What a sample found out besides its readings, if it looked at each descriptor.
+#[derive(Debug)]
+pub struct Look {
+    pub graphics: Reading<Device>,
+    pub cpu_us: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -321,7 +342,7 @@ impl Target {
             },
             _ => return Err(OpenError::Inconclusive),
         };
-        match target.sample() {
+        match target.sample(false) {
             Err(Gone::Refused) => Err(OpenError::Refused),
             _ => Ok(target),
         }
@@ -336,8 +357,8 @@ impl Target {
     }
 
     /// Checks the process handle last, because an exited process still shows zeros.
-    pub fn sample(&self) -> Result<Readings, Gone> {
-        let readings = self.read_all();
+    pub fn sample(&self, look: bool) -> Result<(Readings, Option<Look>), Gone> {
+        let readings = self.read_all(look);
         match self.liveness() {
             Liveness::Alive => readings.ok_or(Gone::Refused),
             Liveness::Exited => Err(Gone::Exited),
@@ -345,12 +366,18 @@ impl Target {
         }
     }
 
-    fn read_all(&self) -> Option<Readings> {
+    fn read_all(&self, look: bool) -> Option<(Readings, Option<Look>)> {
         let stat = match read(&self.folder, "stat") {
             Ok(bytes) => parse_stat(&bytes).ok_or(Reason::Failed),
             Err(error) => Err(reason(error)),
         };
-        let descriptors = self.descriptors();
+        let look_start = read_clock(ClockId::ThreadCPUTime);
+        let kinds = look.then(|| self.look());
+        let look_ns = read_clock(ClockId::ThreadCPUTime) - look_start;
+        let descriptors = match &kinds {
+            Some(Ok((counts, _))) => Reading::Value(counts.iter().sum()),
+            _ => self.descriptors(),
+        };
         let limits = read(&self.folder, "limits");
         let io = read(&self.folder, "io");
         let exe = self.exe();
@@ -406,8 +433,24 @@ impl Target {
         );
         set(Metric::HostAvailable, size(&meminfo, "MemAvailable:"));
         set(Metric::HostOomKills, number(&vmstat, "oom_kill "));
+        for (kind, metric) in KINDS.into_iter().enumerate() {
+            let reading = match &kinds {
+                Some(Ok((counts, _))) => unless_exited(Reading::Value(counts[kind])),
+                Some(Err(error)) => unless_exited(Reading::missing(side_reason(*error))),
+                None => Reading::missing(Reason::NotDue),
+            };
+            set(metric, reading);
+        }
         set(Metric::Gpu, Reading::missing(Reason::NotDue));
         set(Metric::GpuMemory, Reading::missing(Reason::NotDue));
+        let look = kinds.map(|found| Look {
+            graphics: match found {
+                _ if main_thread_exited => Reading::missing(Reason::MainThreadExited),
+                Ok((_, device)) => Reading::Value(device),
+                Err(error) => Reading::missing(side_reason(error)),
+            },
+            cpu_us: look_ns.div_ceil(1000),
+        });
 
         let exe = match main_thread_exited {
             true => Reading::missing(Reason::MainThreadExited),
@@ -427,7 +470,7 @@ impl Target {
             }
         }
 
-        Some(Readings {
+        let readings = Readings {
             start_ticks: from_stat(|stat| stat.start_ticks),
             name: match &stat {
                 Ok(stat) => Reading::Value(stat.name.clone()),
@@ -435,7 +478,8 @@ impl Target {
             },
             exe,
             values,
-        })
+        };
+        Some((readings, look))
     }
 
     fn descriptors(&self) -> Reading<u64> {
@@ -520,27 +564,23 @@ impl Target {
         Reading::Value(children.into_iter().collect())
     }
 
-    pub fn graphics(&self) -> Reading<Device> {
-        let look = || -> Result<Device, Errno> {
-            let mut found = Device::None;
-            let folder = open_folder(&self.folder, "fd")?;
-            for entry in Dir::read_from(&folder)? {
-                match rustix::fs::readlinkat(&folder, entry?.file_name(), Vec::new()) {
-                    Ok(path) => found = found.max(Device::from_path(path.as_bytes())),
-                    // Closed since, or one of the two dots.
-                    Err(Errno::NOENT | Errno::INVAL) => {}
-                    Err(error) => return Err(error),
+    /// Counts what is open, in the order of `KINDS`.
+    fn look(&self) -> Result<([u64; KINDS.len()], Device), Errno> {
+        let mut counts = [0; KINDS.len()];
+        let mut device = Device::None;
+        let folder = open_folder(&self.folder, "fd")?;
+        for entry in Dir::read_from(&folder)? {
+            match rustix::fs::readlinkat(&folder, entry?.file_name(), Vec::new()) {
+                Ok(link) => {
+                    counts[kind(link.as_bytes())] += 1;
+                    device = device.max(Device::from_path(link.as_bytes()));
                 }
-                if found == Device::Nvidia {
-                    break;
-                }
+                // Closed since, or one of the two dots.
+                Err(Errno::NOENT | Errno::INVAL) => {}
+                Err(error) => return Err(error),
             }
-            Ok(found)
-        };
-        match look() {
-            Ok(found) => Reading::Value(found),
-            Err(error) => Reading::missing(side_reason(error)),
         }
+        Ok((counts, device))
     }
 
     pub fn exit_cause(&self) -> Option<Exit> {
@@ -659,8 +699,8 @@ pub mod tests {
             let _ = fs::remove_dir_all(&path);
             let folder = path.join("42");
             fs::create_dir_all(folder.join("fd")).unwrap();
-            for fd in ["0", "1", "2"] {
-                fs::write(folder.join("fd").join(fd), "").unwrap();
+            for (fd, link) in [("0", "/dev/null"), ("1", "pipe:[7]"), ("2", "pipe:[8]")] {
+                symlink(link, folder.join("fd").join(fd)).unwrap();
             }
             let write = |file: &str, content: &str| fs::write(path.join(file), content).unwrap();
             write("42/stat", STAT);
@@ -721,6 +761,10 @@ pub mod tests {
     }
 
     impl Target {
+        pub fn readings(&self) -> Result<Readings, Gone> {
+            self.sample(true).map(|(readings, _)| readings)
+        }
+
         /// The writing end of a pipe without a reader reports only an error.
         pub fn break_handle(&mut self) {
             self.pidfd = std::io::pipe().unwrap().1.into();
@@ -746,7 +790,7 @@ pub mod tests {
     #[test]
     fn every_metric_is_read_from_its_file() {
         let (_fake, target) = Fake::new("all");
-        let readings = target.sample().unwrap();
+        let readings = target.readings().unwrap();
         let expected = [
             (Metric::Cpu, 150),
             (Metric::ChildrenCpu, 50),
@@ -756,6 +800,10 @@ pub mod tests {
             (Metric::Threads, 3),
             (Metric::Descriptors, 3),
             (Metric::DescriptorLimit, 1024),
+            (Metric::Files, 1),
+            (Metric::Sockets, 0),
+            (Metric::Pipes, 2),
+            (Metric::OtherDescriptors, 0),
             (Metric::ReadBytes, 4096),
             (Metric::WriteBytes, 8192),
             (Metric::CancelledWriteBytes, 1),
@@ -786,7 +834,7 @@ pub mod tests {
         fake.write("42/io", "read_bytes: x\nwrite_bytes: 1\n");
         fake.write("vmstat", "pgfault 1\n");
         fs::remove_file(fake.path.join("42/exe")).unwrap();
-        let readings = target.sample().unwrap();
+        let readings = target.readings().unwrap();
         let why = |metric| get(&readings, metric).reason();
         assert_eq!(why(Metric::ReadBytes), Some(Reason::Failed));
         assert_eq!(why(Metric::WriteBytes), None);
@@ -801,9 +849,9 @@ pub mod tests {
     fn one_refused_basic_reading_is_a_refusal() {
         for file in ["stat", "status", "io", "fd"] {
             let (fake, target) = Fake::new(&format!("refused-{file}"));
-            assert!(target.sample().is_ok());
+            assert!(target.readings().is_ok());
             fake.deny(file);
-            assert_eq!(target.sample().unwrap_err(), Gone::Refused, "{file}");
+            assert_eq!(target.readings().unwrap_err(), Gone::Refused, "{file}");
         }
 
         let (fake, target) = Fake::new("refused-exe");
@@ -812,15 +860,15 @@ pub mod tests {
         fs::write(closed.join("program"), "").unwrap();
         fs::remove_file(fake.path.join("42/exe")).unwrap();
         symlink(closed.join("program"), fake.path.join("42/exe")).unwrap();
-        assert!(target.sample().is_ok());
+        assert!(target.readings().is_ok());
         fake.deny("closed");
-        assert_eq!(target.sample().unwrap_err(), Gone::Refused);
+        assert_eq!(target.readings().unwrap_err(), Gone::Refused);
         fake.allow("closed");
 
         fake.deny("limits");
         fake.write("42/io", "");
         fake.write("42/status", "VmRSS: x\nVmSwap: x\n");
-        let readings = target.sample().unwrap();
+        let readings = target.readings().unwrap();
         let why = |metric| get(&readings, metric).reason();
         assert_eq!(why(Metric::DescriptorLimit), Some(Reason::Failed));
         assert_eq!(why(Metric::ReadBytes), Some(Reason::Unsupported));
@@ -828,15 +876,38 @@ pub mod tests {
 
         fake.write("42/stat", &STAT.replace(") S ", ") Z "));
         fake.deny("io");
-        let readings = target.sample().unwrap();
+        let readings = target.readings().unwrap();
         let why = get(&readings, Metric::ReadBytes).reason();
         assert_eq!(why, Some(Reason::MainThreadExited));
     }
 
+    fn kinds(readings: &Readings) -> [Reading<u64>; 4] {
+        KINDS.map(|metric| get(readings, metric).clone())
+    }
+
     #[test]
-    fn an_open_graphics_device_is_found() {
+    fn a_link_tells_the_kind() {
+        for (link, expected) in [
+            ("/home/me/file", Metric::Files),
+            ("/home/me/deleted (deleted)", Metric::Files),
+            ("/socket:[7]", Metric::Files),
+            ("/memfd:shared (deleted)", Metric::Files),
+            ("/dev/null", Metric::Files),
+            ("socket:[7]", Metric::Sockets),
+            ("pipe:[7]", Metric::Pipes),
+            ("anon_inode:[eventpoll]", Metric::OtherDescriptors),
+            ("anon_inode:inotify", Metric::OtherDescriptors),
+            ("net:[4026531840]", Metric::OtherDescriptors),
+        ] {
+            assert_eq!(KINDS[kind(link.as_bytes())], expected, "{link}");
+        }
+    }
+
+    #[test]
+    fn a_look_finds_an_open_graphics_device() {
         let (fake, target) = Fake::new("card");
-        assert_eq!(target.graphics(), Reading::Value(Device::None));
+        let graphics = || target.sample(true).unwrap().1.unwrap().graphics;
+        assert_eq!(graphics(), Reading::Value(Device::None));
         let folder = fake.path.join("42/fd");
         for (fd, path, expected) in [
             ("3", "/dev/nvidiactl", Device::None),
@@ -844,10 +915,33 @@ pub mod tests {
             ("5", "/dev/nvidia1", Device::Nvidia),
         ] {
             symlink(path, folder.join(fd)).unwrap();
-            assert_eq!(target.graphics(), Reading::Value(expected));
+            assert_eq!(graphics(), Reading::Value(expected));
         }
+    }
+
+    #[test]
+    fn a_sample_without_a_look_has_no_counts() {
+        let (_fake, target) = Fake::new("no-look");
+        let (readings, look) = target.sample(false).unwrap();
+        assert!(look.is_none());
+        assert_eq!(
+            kinds(&readings),
+            [(); 4].map(|()| Reading::missing(Reason::NotDue))
+        );
+        assert_eq!(get(&readings, Metric::Descriptors), &Reading::Value(3));
+    }
+
+    #[test]
+    fn a_failed_look_counts_nothing() {
+        let (fake, mut target) = Fake::new("failed-look");
+        // Then the number of descriptors needs no list.
+        target.fd_size_counts = true;
         fake.deny("fd");
-        assert_eq!(target.graphics(), Reading::missing(Reason::Failed));
+        let (readings, look) = target.sample(true).unwrap();
+        let failed = Reading::missing(Reason::Failed);
+        assert_eq!(kinds(&readings), [(); 4].map(|()| failed.clone()));
+        assert_eq!(look.unwrap().graphics, Reading::missing(Reason::Failed));
+        assert!(get(&readings, Metric::Descriptors).value().is_some());
     }
 
     #[test]
@@ -855,7 +949,9 @@ pub mod tests {
         let (fake, target) = Fake::new("zombie");
         fake.write("42/stat", &STAT.replace(") S ", ") Z "));
         fake.write("42/status", "Name:\tdemo\nTgid:\t42\n");
-        let readings = target.sample().unwrap();
+        let (readings, look) = target.sample(true).unwrap();
+        let exited = Reading::missing(Reason::MainThreadExited);
+        assert_eq!(look.unwrap().graphics, exited);
         for metric in METRICS {
             let expected = match metric {
                 Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => None,
@@ -868,7 +964,7 @@ pub mod tests {
         assert_eq!(readings.exe.reason(), Some(Reason::MainThreadExited));
 
         fake.write("42/stat", STAT);
-        let readings = target.sample().unwrap();
+        let readings = target.readings().unwrap();
         let why = get(&readings, Metric::Descriptors).reason();
         assert_eq!(why, Some(Reason::MainThreadExited));
     }
@@ -878,7 +974,7 @@ pub mod tests {
         let (fake, target) = Fake::new("kthread");
         fake.write("42/stat", &STAT.replace("4194304", "2129984"));
         fake.write("42/status", "Name:\tdemo\nTgid:\t42\n");
-        let readings = target.sample().unwrap();
+        let readings = target.readings().unwrap();
         let why = get(&readings, Metric::Rss).reason();
         assert_eq!(why, Some(Reason::Unsupported));
     }
@@ -886,17 +982,17 @@ pub mod tests {
     #[test]
     fn a_sample_is_discarded_if_the_target_is_gone_afterwards() {
         let (mut fake, target) = Fake::new("gone");
-        assert!(target.sample().is_ok());
+        assert!(target.readings().is_ok());
         fake.exit();
         assert!(read(&target.folder, "stat").is_ok());
-        assert_eq!(target.sample().unwrap_err(), Gone::Exited);
+        assert_eq!(target.readings().unwrap_err(), Gone::Exited);
     }
 
     #[test]
     fn a_broken_handle_is_not_an_exit() {
         let (_fake, mut target) = Fake::new("broken");
         target.break_handle();
-        assert_eq!(target.sample().unwrap_err(), Gone::Unknown);
+        assert_eq!(target.readings().unwrap_err(), Gone::Unknown);
     }
 
     #[test]
@@ -1039,8 +1135,9 @@ pub mod tests {
         let stat = fs::read(format!("/proc/{}/stat", child.id())).unwrap();
         assert_eq!(target.start_ticks, parse_stat(&stat).unwrap().start_ticks);
 
-        let readings = target.sample().unwrap();
-        for metric in METRICS.into_iter().filter(|metric| !metric.is_gpu()) {
+        let readings = target.readings().unwrap();
+        let gpu = [Metric::Gpu, Metric::GpuMemory];
+        for metric in METRICS.into_iter().filter(|m| !gpu.contains(m)) {
             assert!(
                 get(&readings, metric).value().is_some(),
                 "{metric:?}: {:?}",
@@ -1065,7 +1162,7 @@ pub mod tests {
         child.kill().unwrap();
         while slow.liveness() == Liveness::Alive {}
         assert!(read(&slow.folder, "stat").is_ok());
-        assert_eq!(slow.sample().unwrap_err(), Gone::Exited);
+        assert_eq!(slow.readings().unwrap_err(), Gone::Exited);
         assert_eq!(Target::open(child.id()).unwrap_err(), OpenError::Exited);
 
         child.wait().unwrap();
@@ -1076,16 +1173,17 @@ pub mod tests {
     /// The kernel refuses some files of a process that is about to end, while
     /// it still counts as alive. That must not look like a refusal.
     #[test]
-    fn a_process_that_ends_is_never_taken_for_refused() {
+    fn a_process_that_ends_is_never_refused_or_counted_in_part() {
         use std::io::Read;
         use std::process::{Command, Stdio};
-        let ends = "print(flush=True); time.sleep(0.005)";
+        let ends = "[os.open('/dev/null', 0) for _ in range(300)]\n\
+                    print(flush=True); time.sleep(0.005)";
         let thread = format!(
-            "import ctypes, threading, time\n\
+            "import ctypes, os, threading, time\n\
              threading.Thread(target=time.sleep, args=(0.05,)).start()\n\
              {ends}; ctypes.CDLL(None).pthread_exit(None)"
         );
-        let process = format!("import time; {ends}");
+        let process = format!("import os, time\n{ends}");
         std::thread::scope(|scope| {
             for script in [&thread, &process] {
                 scope.spawn(move || {
@@ -1101,9 +1199,17 @@ pub mod tests {
                         match Target::open(child.id()) {
                             Err(error) => assert_eq!(error, OpenError::Exited),
                             Ok(target) => loop {
-                                if let Err(gone) = target.sample() {
-                                    assert_eq!(gone, Gone::Exited);
-                                    break;
+                                match target.readings() {
+                                    Ok(readings) => match get(&readings, Metric::Files) {
+                                        Reading::Value(files) => assert!(*files >= 300),
+                                        Reading::Missing { missing } => {
+                                            assert_eq!(*missing, Reason::MainThreadExited);
+                                        }
+                                    },
+                                    Err(gone) => {
+                                        assert_eq!(gone, Gone::Exited);
+                                        break;
+                                    }
                                 }
                             },
                         }
