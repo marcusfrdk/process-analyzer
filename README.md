@@ -33,6 +33,8 @@ sudo pa PID             # record a process that requires root
 sudo pa docker NAME     # record a Docker container
 pa report last          # show the latest report
 pa report list          # list all reports
+pa compare ID           # compare a report with the latest one
+pa report last --html > report.html   # save a page to share
 ```
 
 Reports are saved in `~/.local/share/process-analyzer/reports/`. See `pa --help` for all options.

@@ -1,3 +1,8 @@
+mod compare;
+mod page;
+
+pub use compare::compare;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
@@ -834,8 +839,18 @@ pub fn escape_json(json: &str) -> String {
 
 /// A closed terminal or pipe is no error, because the report is already saved.
 pub fn print_out(text: &str) {
+    let _ = export(text);
+}
+
+/// For output that may be going to a file.
+pub fn export(text: &str) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(format!("cannot write the output: {error}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn print_lines(lines: &[String]) {
@@ -917,6 +932,13 @@ pub fn length(ms: u64) -> String {
     parts.join(" ")
 }
 
+fn interval(report: &Report) -> String {
+    match report.settings.interval_ms {
+        ms @ ..1000 => format!("{ms} ms"),
+        ms => length(ms),
+    }
+}
+
 fn plural(count: u64, one: &str, many: &str) -> String {
     match count {
         1 => format!("1 {one}"),
@@ -947,6 +969,10 @@ const NARROWEST_CHART: usize = 8;
 const NAME_COLUMN: usize = 22;
 /// In the summary. The report has more.
 const MOST_LISTED: usize = 5;
+const LIST: &str = "Mean per process";
+const LIST_HEADS: [&str; LISTED.len()] = ["CPU", "Memory", "GPU", "GPU memory"];
+type Shares = [String; LISTED.len()];
+type Listing<'a> = (Vec<(&'a Process, Shares)>, Option<Shares>);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Style {
@@ -1122,19 +1148,26 @@ impl Row {
     }
 }
 
+fn highest(values: &[Option<f64>]) -> Option<f64> {
+    values.iter().flatten().copied().reduce(f64::max)
+}
+
+/// At most this many steps, each with its first slot and its highest value.
+fn steps(slots: &[Option<f64>], most: usize) -> Vec<(usize, Option<f64>)> {
+    let count = most.min(slots.len());
+    let start = |i: usize| i * slots.len() / count;
+    let step = |i: usize| (start(i), highest(&slots[start(i)..start(i + 1)]));
+    (0..count).map(step).collect()
+}
+
 fn draw(slots: &[Option<f64>], columns: usize) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let highest = |slots: &[Option<f64>]| slots.iter().flatten().copied().reduce(f64::max);
     let top = highest(slots).unwrap_or(0.0);
-    let columns = columns.min(slots.len());
-    let column = |i: usize| {
-        let part = &slots[i * slots.len() / columns..(i + 1) * slots.len() / columns];
-        match highest(part) {
-            Some(value) => BARS[((value / top * 8.0) as usize).min(7)],
-            None => '·',
-        }
+    let column = |(_, value): (usize, Option<f64>)| match value {
+        Some(value) => BARS[((value / top * 8.0) as usize).min(7)],
+        None => '·',
     };
-    (0..columns).map(column).collect()
+    steps(slots, columns).into_iter().map(column).collect()
 }
 
 fn table(heads: &[&str], rows: &[Row], width: usize) -> Vec<Line> {
@@ -1321,10 +1354,13 @@ impl Report {
         self.started_utc.local(tz, "%Y-%m-%d %H:%M:%S")
     }
 
-    pub fn summary(&self, view: &View) -> Vec<Line> {
-        let width = view.columns.min(WIDEST);
-        let slot_ms = self.resolution.slot_ms.max(1);
-        let rows = ROWS.map(|(label, metric, show)| {
+    fn slot_ms(&self) -> u64 {
+        self.resolution.slot_ms.max(1)
+    }
+
+    fn rows(&self) -> [Row; ROWS.len()] {
+        let slot_ms = self.slot_ms();
+        ROWS.map(|(label, metric, show)| {
             let Some(total) = self.total(metric) else {
                 return Row::new(label, vec![None; 3]);
             };
@@ -1358,18 +1394,29 @@ impl Report {
             let limit = limits.and_then(|limits| container_limit(metric, limits));
             row.beside = limit.or(row.beside);
             row
-        });
+        })
+    }
 
-        let started = self.started_utc.local(&view.tz, "%-d %b %Y %H:%M");
-        let time = format!("{started} · {}", length(self.duration_ms));
+    fn titles(&self) -> [Option<&str>; 2] {
         let container = self.container.as_ref();
-        let titles = [
+        [
             self.settings.label.as_deref(),
             container.map(|container| container.is.name.as_str()),
-        ];
-        let mut lines = header(titles, self.target_name(), self.target.pid, time, width);
+        ]
+    }
+
+    fn heading(&self, tz: &TimeZone, width: usize) -> Vec<Line> {
+        let started = self.started_utc.local(tz, "%-d %b %Y %H:%M");
+        let time = format!("{started} · {}", length(self.duration_ms));
+        let (name, pid) = (self.target_name(), self.target.pid);
+        header(self.titles(), name, pid, time, width)
+    }
+
+    pub fn summary(&self, view: &View) -> Vec<Line> {
+        let width = view.columns.min(WIDEST);
+        let mut lines = self.heading(&view.tz, width);
         lines.push(Line::default());
-        lines.extend(table(&["mean", "max", "last"], &rows, width));
+        lines.extend(table(&["mean", "max", "last"], &self.rows(), width));
         lines.extend(self.process_list(width));
         let notes = self.notes(view);
         if !notes.is_empty() {
@@ -1388,37 +1435,41 @@ impl Report {
         most.is_some_and(|most| most.value.0 > 1.0)
     }
 
-    /// Which process the means in the rows come from.
-    fn process_list(&self, width: usize) -> Vec<Line> {
+    /// Which process the means in the rows come from, and those of all others.
+    fn shares(&self, most: usize) -> Option<Listing<'_>> {
         const SHOW: [fn(f64) -> String; LISTED.len()] = [percent, bytes, percent, bytes];
         let found = self.processes.as_ref();
-        let Some(processes) = found.filter(|found| !found.listed.is_empty()) else {
-            return Vec::new();
-        };
+        let processes = found.filter(|found| !found.listed.is_empty())?;
         let mut others = LISTED.map(|metric| {
             let others = processes.others.get(metric.name()).copied();
             others.flatten().map(|mean| mean.0)
         });
-        let (shown, rest) = processes
-            .listed
-            .split_at(processes.listed.len().min(MOST_LISTED));
+        let (shown, rest) = processes.listed.split_at(processes.listed.len().min(most));
         for process in rest {
             for (others, mean) in others.iter_mut().zip(process.means()) {
                 *others = others.map(|others| others + mean.unwrap_or(0.0));
             }
         }
-        let figures = |means: [Option<f64>; LISTED.len()]| -> [String; LISTED.len()] {
+        let figures = |means: [Option<f64>; LISTED.len()]| -> Shares {
             std::array::from_fn(|i| means[i].map_or("n/a".into(), SHOW[i]))
         };
         let others = figures(others);
         let is_nothing = |figure: &String| ["0", "0%", "n/a"].contains(&figure.as_str());
         let has_others = !rest.is_empty() || !others.iter().all(is_nothing);
         if !self.had_children() && !has_others {
-            return Vec::new();
+            return None;
         }
+        let shown = shown.iter();
+        let shown = shown.map(|process| (process, figures(process.means())));
+        Some((shown.collect(), has_others.then_some(others)))
+    }
 
+    fn process_list(&self, width: usize) -> Vec<Line> {
+        let Some((shown, others)) = self.shares(MOST_LISTED) else {
+            return Vec::new();
+        };
         let is_wide = 2 + NAME_COLUMN + LISTED.len() * COLUMN <= width;
-        let line = |style: Style, name: String, figures: [String; LISTED.len()]| {
+        let line = |style: Style, name: String, figures: Shares| {
             if !is_wide {
                 let figures = figures.join(" ");
                 let name = fit(&name, width.saturating_sub(columns(&figures) + 1));
@@ -1434,19 +1485,17 @@ impl Report {
             }
             line
         };
-        let heads = ["CPU", "Memory", "GPU", "GPU memory"].map(String::from);
         let mut lines = vec![
             Line::default(),
-            line(Style::Dim, "Mean per process".into(), heads),
+            line(Style::Dim, LIST.into(), LIST_HEADS.map(String::from)),
         ];
-        for process in shown {
+        for (process, figures) in shown {
             let pid = process.pid.to_string();
             let name = escape(process.name.as_deref().unwrap_or("unknown"));
             let name = fit(&name, NAME_COLUMN - pid.len() - 1);
-            let figures = figures(process.means());
             lines.push(line(Style::Plain, format!("{name} {pid}"), figures));
         }
-        if has_others {
+        if let Some(others) = others {
             lines.push(line(Style::Plain, "Others".into(), others));
         }
         lines
@@ -1690,7 +1739,7 @@ pub mod tests {
         lines.iter().map(|line| line.text(false) + "\n").collect()
     }
 
-    fn summary(report: &Report) -> String {
+    pub fn summary(report: &Report) -> String {
         print(&report.summary(&view()))
     }
 
@@ -1704,7 +1753,7 @@ pub mod tests {
         lines.find(|line| line.starts_with(label)).unwrap()
     }
 
-    fn with(metric: Metric, readings: &[Reading<u64>]) -> Recorder {
+    pub fn with(metric: Metric, readings: &[Reading<u64>]) -> Recorder {
         let mut recorder = recorder();
         for (seq, reading) in (1..).zip(readings) {
             let mut sample = sample(seq, (seq - 1) * 1000);
@@ -2100,6 +2149,8 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         assert!(opened.gpu.is_none());
         let text = summary(&opened);
         assert_eq!(text, summary(&report));
+        let page = |report: &Report| report.page_in(TimeZone::UTC, false);
+        assert_eq!(page(&opened), page(&report));
         for label in ["Files", "Sockets", "Pipes", "Other", "GPU  ", "GPU memory"] {
             assert!(row(&text, label).ends_with(" n/a        n/a        n/a"));
         }
@@ -2125,14 +2176,22 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             .to_string()
             .replace("\"memory_bytes\"", "\"rss_bytes\"");
         assert!(old.contains("\"rss_bytes\"") && !old.contains("processes"));
-        let text = summary(&Report::parse(old.as_bytes()).unwrap());
+        let opened = Report::parse(old.as_bytes()).unwrap();
+        assert!(
+            opened
+                .page_in(TimeZone::UTC, false)
+                .contains("<td>1.0 MiB</td>")
+        );
+        let table = compare(&opened, &report, &TimeZone::UTC).join("\n");
+        assert!(row(&table, "Memory").starts_with("Memory         1.0 MiB    1.0 MiB "));
+        let text = summary(&opened);
         assert!(row(&text, "Memory").ends_with(" 1.0 MiB    1.0 MiB    1.0 MiB"));
         assert!(row(&text, "Processes").ends_with(" n/a        n/a        n/a"));
         assert!(text.contains("\n  2 running children, not included\n"));
         assert!(!text.contains("Mean per process"));
     }
 
-    fn family() -> Report {
+    pub fn family() -> Report {
         let mut recorder = recorder();
         let gib = 1 << 30;
         let parts = |cpu: u64| {

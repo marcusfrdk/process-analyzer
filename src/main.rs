@@ -14,6 +14,7 @@ mod timeline;
 mod tree;
 
 use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,15 +24,16 @@ use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, value_parser};
 use jiff::tz::TimeZone;
 
 use record::{FAILED, OK, Options, USAGE, Which};
-use report::{print_error, print_lines, print_out, say};
+use report::{Report, compare, print_error, print_lines, print_out, say};
 use split::Role;
 
 const USAGE_LINES: &str = "pa PID [--duration TIME] [--interval TIME] [--label TEXT]
               [--output FILE] [--quiet]
        pa docker NAME [the same options]
        pa report list
-       pa report last [--json]
-       pa report ID|PATH [--json]
+       pa report last [--json|--html]
+       pa report ID|PATH [--json|--html]
+       pa compare BEFORE [AFTER]
        pa --help | --version";
 
 const AFTER_HELP: &str = "\
@@ -113,8 +115,8 @@ enum Command {
     },
     /// List or show saved reports
     #[command(override_usage = "pa report list
-       pa report last [--json]
-       pa report ID|PATH [--json]")]
+       pa report last [--json|--html]
+       pa report ID|PATH [--json|--html]")]
     Report {
         /// `list`, `last`, the beginning of an ID, or a path. Anything with a
         /// `/` or ending in `.json` is a path
@@ -122,9 +124,30 @@ enum Command {
         which: OsString,
 
         /// Print the saved data instead of the summary
-        #[arg(long)]
+        #[arg(long, conflicts_with = "html")]
         json: bool,
+
+        /// Print a page for a browser instead, to save as a file
+        #[arg(long)]
+        html: bool,
     },
+    /// Show what changed between two reports
+    #[command(override_usage = "pa compare BEFORE [AFTER]")]
+    Compare {
+        /// Anything that `pa report` can show
+        #[arg(value_name = "BEFORE")]
+        before: OsString,
+
+        /// The same
+        #[arg(value_name = "AFTER", default_value = "last")]
+        after: OsString,
+    },
+}
+
+enum Form {
+    Summary,
+    Json,
+    Page,
 }
 
 fn parse_time(text: &str) -> Result<u64, String> {
@@ -168,9 +191,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
         return invalid(ErrorKind::ValueValidation, message);
     }
     match &cli.command {
-        Some(Command::Report { which, json: true }) if which == "list" => {
-            let message = "--json cannot be used with 'report list'";
-            invalid(ErrorKind::ArgumentConflict, message)
+        Some(Command::Report { which, json, html }) if which == "list" && (*json || *html) => {
+            let option = if *json { "--json" } else { "--html" };
+            let message = format!("{option} cannot be used with 'report list'");
+            invalid(ErrorKind::ArgumentConflict, &message)
         }
         _ => Ok(cli),
     }
@@ -211,17 +235,27 @@ fn main() -> ExitCode {
         _ => None,
     };
     let text = |given: OsString| linux::text(given.as_bytes());
+    if let (Some(Command::Report { .. } | Command::Compare { .. }), Role::Root(user)) =
+        (&cli.command, &role)
+    {
+        let error = user.take_over();
+        say(&format!("cannot continue as the user of sudo: {error}"));
+        return ExitCode::from(FAILED);
+    }
     let (which, recording) = match (cli.command, cli.pid) {
-        (Some(Command::Report { which, json }), _) => {
-            return ExitCode::from(match role {
-                Role::Root(user) => {
-                    let error = user.take_over();
-                    say(&format!("cannot continue as the user of sudo: {error}"));
-                    FAILED
-                }
-                _ if which == "list" => list_reports(account),
-                _ => show_report(account, &which, json),
-            });
+        (Some(Command::Report { which, .. }), _) if which == "list" => {
+            return ExitCode::from(list_reports(account));
+        }
+        (Some(Command::Report { which, json, html }), _) => {
+            let form = match (json, html) {
+                (true, _) => Form::Json,
+                (_, true) => Form::Page,
+                _ => Form::Summary,
+            };
+            return ExitCode::from(show_report(account, &which, &form));
+        }
+        (Some(Command::Compare { before, after }), _) => {
+            return ExitCode::from(compare_reports(account, &before, &after));
         }
         (Some(Command::Docker { name, recording }), _) => {
             let Some(name) = name else {
@@ -250,19 +284,58 @@ fn main() -> ExitCode {
     })
 }
 
-fn show_report(account: Option<u32>, which: &OsStr, json: bool) -> u8 {
-    let opened = store::find(account, which).and_then(|path| store::open(&path));
-    match opened {
-        Ok((_, text)) if json => print_out(&report::escape_json(&text)),
-        Ok((report, _)) => {
-            report::print_summary(&report, store::is_live(&report), true);
+fn open_report(account: Option<u32>, which: &OsStr) -> Result<(Report, String), String> {
+    store::find(account, which).and_then(|path| store::open(&path))
+}
+
+fn show_report(account: Option<u32>, which: &OsStr, form: &Form) -> u8 {
+    if matches!(form, Form::Page) && std::io::stdout().is_terminal() {
+        say("add > report.html to save the page.");
+        return USAGE;
+    }
+    let shown = open_report(account, which).and_then(|(report, text)| {
+        let running = store::is_live(&report);
+        match form {
+            Form::Summary => {
+                report::print_summary(&report, running, true);
+                Ok(())
+            }
+            Form::Json => report::export(&report::escape_json(&text)),
+            Form::Page => report::export(&report.page(running)),
         }
+    });
+    finish(shown)
+}
+
+fn finish(result: Result<(), String>) -> u8 {
+    match result {
+        Ok(()) => OK,
         Err(error) => {
             say(&error);
-            return FAILED;
+            FAILED
         }
     }
-    OK
+}
+
+fn compare_reports(account: Option<u32>, before: &OsStr, after: &OsStr) -> u8 {
+    let open = |which| open_report(account, which).map(|(report, _)| report);
+    let opened = open(before).and_then(|before| Ok((before, open(after)?)));
+    let writer = |report: &Report| {
+        let writer = &report.analyzer;
+        (writer.boot_id.clone(), writer.pid, writer.start_ticks)
+    };
+    match opened {
+        // An ID can be there twice, but every recording has its own process.
+        Ok((before, after)) if writer(&before) == writer(&after) => {
+            say("both are the same report.");
+            USAGE
+        }
+        Ok((before, after)) => {
+            print_lines(&compare(&before, &after, &TimeZone::system()));
+            OK
+        }
+        Err(error) => finish(Err(error)),
+    }
 }
 
 fn list_reports(account: Option<u32>) -> u8 {
@@ -373,6 +446,10 @@ mod tests {
             "report",
             "report list --json",
             "report last list",
+            "report list --html",
+            "report last --json --html",
+            "compare",
+            "compare 1 2 3",
             "1 report last",
             "help",
         ] {

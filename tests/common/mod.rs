@@ -50,12 +50,19 @@ pub fn give_to_user(path: &Path) {
 pub struct Home(pub PathBuf);
 
 impl Home {
+    /// In memory, because saving to a slow disk can take longer than a test
+    /// waits for samples.
     pub fn new(name: &str) -> Home {
-        let name = format!("pa-{name}-{}", std::process::id());
-        let path = match user() {
-            Some(_) => std::env::temp_dir().join(name),
-            None => Path::new(env!("CARGO_TARGET_TMPDIR")).join(name),
-        };
+        Home::inside(Path::new("/dev/shm"), name)
+    }
+
+    /// What is written into memory does not count as written.
+    pub fn on_disk(name: &str) -> Home {
+        Home::inside(Path::new(env!("CARGO_TARGET_TMPDIR")), name)
+    }
+
+    fn inside(folder: &Path, name: &str) -> Home {
+        let path = folder.join(format!("pa-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
         give_to_user(&path);
@@ -204,7 +211,7 @@ pub fn rehearse(command: &mut Command) {
 
 pub fn is_running(pid: u32, start_ticks: u64) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
-    stat.is_ok_and(|stat| !stat.contains(") Z ")) && self::start_ticks(pid) == start_ticks
+    stat.is_ok_and(|stat| !stat.contains(") Z ") && started(&stat) == start_ticks)
 }
 
 pub fn read_json(path: &Path) -> Value {
@@ -514,7 +521,10 @@ pub fn open_terminal(path: &str) -> File {
 }
 
 pub fn start_ticks(pid: u32) -> u64 {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    started(&fs::read_to_string(format!("/proc/{pid}/stat")).unwrap())
+}
+
+fn started(stat: &str) -> u64 {
     let rest = &stat[stat.rfind(')').unwrap() + 2..];
     rest.split(' ').nth(19).unwrap().parse().unwrap()
 }

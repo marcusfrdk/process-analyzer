@@ -1185,6 +1185,13 @@ pub mod tests {
         }
     }
 
+    pub fn two_interrupts() -> Signals {
+        Signals {
+            interrupts: Some((UnixStream::pair().unwrap().0, Cell::new(2))),
+            ..no_signals()
+        }
+    }
+
     #[test]
     fn a_lost_identity_ends_the_recording_and_saves_it() {
         let (fake, target) = Fake::new("identity");

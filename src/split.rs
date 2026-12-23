@@ -333,6 +333,10 @@ impl Connection {
         deadline: Instant,
         signals: &Signals,
     ) -> Result<ExitStatus, Broken> {
+        // The writer must not begin another save after a second Ctrl+C.
+        if signals.forced() {
+            return Err(Broken::Forced);
+        }
         self.deliver(message, deadline, signals)?;
         self.wait_for_exit(deadline, signals)
     }
@@ -507,7 +511,7 @@ fn serve(socket: &OwnedFd, options: Options) -> u8 {
 mod tests {
     use super::*;
     use crate::linux::tests::Fake;
-    use crate::record::tests::{no_signals, options, start};
+    use crate::record::tests::{no_signals, options, start, two_interrupts};
     use crate::report::{Report, StopReason};
     use crate::timeline::{Group, Loss};
     use std::path::Path;
@@ -727,6 +731,32 @@ mod tests {
             assert_eq!(received.group.parts[0].name.as_deref(), sent);
             connection.writer.wait().unwrap();
         }
+    }
+
+    #[test]
+    fn a_second_ctrl_c_comes_before_the_final_save() {
+        let (mut fake, target) = Fake::new("forced");
+        let (socket, theirs) = pair().unwrap();
+        let writer = Command::new("sleep").arg("60").spawn().unwrap();
+        let connection = Connection {
+            writer,
+            socket,
+            dropped: 0,
+            has_begun: true,
+        };
+        let Some(Message::End(closing)) = script(&mut fake, &target).pop() else {
+            panic!("no end");
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        assert_eq!(
+            connection.close(*closing, deadline, &two_interrupts()),
+            FAILED
+        );
+        let received = recv(&theirs, &mut [0; 1][..], RecvFlags::DONTWAIT);
+        assert!(
+            matches!(received, Ok((0, _))),
+            "the writer was told to finish"
+        );
     }
 
     #[test]

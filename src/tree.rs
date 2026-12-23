@@ -164,11 +164,13 @@ impl Tree {
         let container = self.container.as_ref();
         let whole = container.map(|group| (group.figures(ticks_per_second), group.limits()));
         let before = std::mem::take(&mut self.outside);
+        let ns = u128::from(read_clock(ClockId::Boottime));
+        let now_ticks = (ns * u128::from(ticks_per_second) / 1_000_000_000) as u64;
         let is_complete = self.find(t_ms, &before);
         let is_one_gone = before.keys().any(|pid| !self.outside.contains_key(pid));
         let mut now = self.read(look)?;
         self.settle(&mut now, look)?;
-        let (amounts, breaks_rates) = self.account(&now, ticks_per_second, is_one_gone);
+        let (amounts, breaks_rates) = self.account(&now, now_ticks, is_one_gone);
 
         let left_out = now.iter().filter(|now| matches!(now, Now::LeftOut(_)));
         let hidden = self
@@ -433,14 +435,11 @@ impl Tree {
     fn account(
         &mut self,
         now: &[Now],
-        ticks_per_second: u64,
+        now_ticks: u64,
         is_one_gone: bool,
     ) -> ([Reading<u64>; WORK.len()], bool) {
         let is_first = self.begun_ticks.is_none();
-        let begun_ticks = *self.begun_ticks.get_or_insert_with(|| {
-            let ns = u128::from(read_clock(ClockId::Boottime));
-            (ns * u128::from(ticks_per_second) / 1_000_000_000) as u64
-        });
+        let begun_ticks = *self.begun_ticks.get_or_insert(now_ticks);
         let mut offsets = self.offsets;
         let mut add = |amounts: [u64; WORK.len()], sign: i64| {
             for (offset, amount) in offsets.iter_mut().zip(amounts) {
@@ -475,7 +474,8 @@ impl Tree {
                 Now::Running(seen) => seen.is_exiting,
                 _ => true,
             };
-            let is_older = member.target.start_ticks <= begun_ticks;
+            // One from the same tick would have been found by the first sample.
+            let is_older = member.target.start_ticks < begun_ticks;
             let work = match now {
                 Now::Running(seen) => {
                     let readings = WORK.map(|metric| work(seen, metric));
@@ -782,6 +782,21 @@ mod tests {
         family.collect(child);
         family.set(0, is(OLD, 1000, 571).collected(310, 100));
         assert_eq!(family.sample().work(), (1, 1010, 501));
+    }
+
+    #[test]
+    fn a_child_that_starts_right_after_the_first_look_is_new() {
+        let ticks = || read_clock(ClockId::Boottime) / 10_000_000;
+        let (mut family, begun) = loop {
+            let mut family = Family::new("same-tick", is(OLD, 1000, 500));
+            let before = ticks();
+            family.sample();
+            if ticks() == before {
+                break (family, before);
+            }
+        };
+        family.add(is(begun, 30, 7));
+        assert_eq!(family.sample().work(), (2, 1030, 507));
     }
 
     #[test]

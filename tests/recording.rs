@@ -13,8 +13,11 @@ use serde_json::{Value, json};
 
 const FAST: [&str; 2] = ["--interval", "100ms"];
 
-fn some_samples() {
-    std::thread::sleep(Duration::from_millis(450));
+/// The tool sleeps once between two samples, however slow the computer is.
+fn some_samples(tool: u32) {
+    let sleeps = || -> u64 { status(tool, "voluntary_ctxt_switches")[0].parse().unwrap() };
+    let before = sleeps();
+    wait_for("some samples", || (sleeps() >= before + 5).then_some(()));
 }
 
 fn events<'a>(report: &'a Value, kind: &str) -> Vec<&'a Value> {
@@ -34,7 +37,7 @@ fn an_own_process_has_every_metric() {
     let recording = home.start(target.id(), &FAST);
     let threads = fs::read_to_string(format!("/proc/{}/status", recording.id())).unwrap();
     assert!(threads.contains("Threads:\t1\n"), "{threads}");
-    some_samples();
+    some_samples(recording.id());
     recording.stop().expect(0);
 
     let report = home.report();
@@ -70,7 +73,8 @@ fn a_busy_process_shows_more_cpu_than_an_idle_one() {
 #[test]
 fn collected_children_count_like_the_process_itself() {
     let home = Home::new("collected");
-    let file = home.0.join("data");
+    let disk = Home::on_disk("collected");
+    let file = disk.0.join("data");
     let mut target = Target::shell(&format!(
         "echo ready; read x; sh -c 'dd if=/dev/zero of={} bs=1M count=20 conv=fsync 2>/dev/null; \
          i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done'; echo; read x",
@@ -86,7 +90,7 @@ fn collected_children_count_like_the_process_itself() {
         .unwrap()
         .read_exact(&mut byte)
         .unwrap();
-    some_samples();
+    some_samples(recording.id());
     let ended = recording.stop().expect(0);
 
     let report = home.report();
@@ -139,7 +143,7 @@ fn an_exited_target_ends_the_recording_without_zeros() {
     let home = Home::new("uncollected");
     let mut target = Target::idle();
     let recording = home.start(target.id(), &FAST);
-    some_samples();
+    some_samples(recording.id());
     let before = home.report();
     // Nobody collects it, so its files stay readable and show zeros.
     target.kill();
@@ -260,7 +264,8 @@ fn an_ended_main_thread_keeps_the_recording_going() {
     });
     let recording = home.start(target.id(), &FAST);
     target.go_on();
-    std::thread::sleep(Duration::from_millis(900));
+    some_samples(recording.id());
+    some_samples(recording.id());
     let ended = recording.stop().expect(0);
 
     let report = home.report();
@@ -306,11 +311,11 @@ fn programs_and_names_that_change() {
     let mut target =
         Target::shell("echo ready; read x; printf renamed > /proc/$$/comm; read x; exec sleep 60");
     let recording = home.start(target.id(), &FAST);
-    some_samples();
+    some_samples(recording.id());
     target.go_on();
-    some_samples();
+    some_samples(recording.id());
     target.go_on();
-    some_samples();
+    some_samples(recording.id());
     let ended = recording.stop().expect(0);
 
     let report = home.report();
@@ -352,11 +357,11 @@ fn replacing_a_program_on_disk_is_no_program_change() {
     child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
     let target = Target(child);
     let recording = home.start(target.id(), &FAST);
-    some_samples();
+    some_samples(recording.id());
     let update = home.0.join("update");
     copy_program(&real, &update);
     fs::rename(&update, &program).unwrap();
-    some_samples();
+    some_samples(recording.id());
     recording.stop().expect(0);
     let report = home.report();
     assert_eq!(report["events"], json!([]));
@@ -382,7 +387,7 @@ fn nohup_keeps_the_recording_going() {
         .unwrap();
     home.await_report();
     signal(&child, Signal::HUP);
-    some_samples();
+    some_samples(child.id());
     assert!(
         child.try_wait().unwrap().is_none(),
         "SIGHUP ended the recording"
@@ -589,8 +594,7 @@ fn private_details_of_the_target_are_never_stored() {
          child = os.fork()\n\
          if child == 0:\n    \
              os.chdir('{}')\n    \
-             print('ready', flush=True)\n    \
-             os.execve('/bin/sh', ['sh', '-c', 'read x', '{marker}'], {{'X': '{marker}'}})\n\
+             os.execve('/bin/sh', ['sh', '-c', 'echo ready; read x', '{marker}'], {{'X': '{marker}'}})\n\
          os.waitpid(child, 0)",
         file.display(),
         folder.display()
@@ -718,7 +722,7 @@ fn shown(name: &str, size: (u16, u16), args: &[&str], change: fn(&mut Command)) 
         ws_ypixel: 0,
     };
     rustix::termios::tcsetwinsize(&window, size).unwrap();
-    let mut all = vec!["--duration", "500ms", "--interval", "100ms"];
+    let mut all = vec!["--duration", "1h", "--interval", "100ms"];
     all.extend(args);
     let recording = home.start_unchecked(target.id(), &all, |command| {
         command.env_remove("NO_COLOR");
@@ -726,13 +730,21 @@ fn shown(name: &str, size: (u16, u16), args: &[&str], change: fn(&mut Command)) 
         command.stderr(open_terminal(&path));
         change(command);
     });
-    recording.end().expect(0);
+    rustix::io::ioctl_fionbio(&window, true).unwrap();
     let (mut shown, mut part) = (Vec::new(), [0; 4096]);
-    // Once nothing has it open, a terminal ends with an error.
-    while let Ok(length @ 1..) = window.read(&mut part) {
-        shown.extend(&part[..length]);
-    }
-    String::from_utf8(shown).unwrap()
+    let mut read_on = || {
+        while let Ok(length @ 1..) = window.read(&mut part) {
+            shown.extend(&part[..length]);
+        }
+        String::from_utf8_lossy(&shown).into_owned()
+    };
+    let draws = if args.contains(&"--quiet") { 0 } else { 4 };
+    wait_for("the panel", || {
+        (read_on().matches("\x1b[J").count() >= draws).then_some(())
+    });
+    home.await_report();
+    recording.stop().expect(0);
+    read_on()
 }
 
 const ROWS: [&str; 14] = [
@@ -761,7 +773,7 @@ fn the_panel_is_drawn_in_place_and_removed() {
     assert_eq!(panel.len(), 17, "{panel:#?}");
     assert_eq!(panel[16], "", "the cursor has its own line");
     assert!(panel[0].starts_with("my label  sh "), "{panel:#?}");
-    assert!(panel[0].ends_with(" / 0:00:00"), "{panel:#?}");
+    assert!(panel[0].ends_with(" / 1:00:00"), "{panel:#?}");
     for (line, row) in panel[2..].iter().zip(ROWS) {
         assert!(line.trim_start().starts_with(row), "{panel:#?}");
     }
@@ -783,7 +795,8 @@ fn a_low_terminal_shows_only_the_first_line() {
     let draws: Vec<_> = written.split_inclusive("\x1b[J").collect();
     let panel = screen(&draws[..3].concat(), 90);
     assert_eq!(panel.len(), 2, "{panel:#?}");
-    assert!(panel[0].starts_with("sh ") && panel[0].contains("0:00:00 / 0:00:00"));
+    assert!(panel[0].starts_with("sh ") && panel[0].contains(" 0:00:0"));
+    assert!(panel[0].ends_with(" / 1:00:00"), "{panel:#?}");
 }
 
 #[test]
@@ -831,7 +844,7 @@ fn a_closed_terminal_saves_the_recording() {
     // Our own copies must not keep the terminal open.
     drop(command);
     home.await_report();
-    some_samples();
+    some_samples(child.id());
     drop(window);
     let status = wait_for("the analyzer ends", || child.try_wait().unwrap());
     assert_eq!(status.code(), Some(0), "{status:?}");

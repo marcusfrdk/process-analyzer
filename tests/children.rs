@@ -53,6 +53,7 @@ fn kill(pid: u32) {
 #[test]
 fn work_of_short_lived_children_is_complete() {
     let home = Home::new("short-lived");
+    let disk = Home::on_disk("short-lived");
     let mut target = Target::python(&format!(
         "import os, time
 print('ready', flush=True); input()
@@ -64,7 +65,7 @@ for number in range(30):
         os._exit(0)
     os.wait()
 print('done', flush=True); input()",
-        home.0.join("data").display()
+        disk.0.join("data").display()
     ));
     let before = work(target.id());
     let recording = home.start(target.id(), &FAST);
@@ -88,6 +89,7 @@ print('done', flush=True); input()",
 #[test]
 fn an_ignored_child_makes_no_total_fall() {
     let home = Home::new("ignored");
+    let disk = Home::on_disk("ignored");
     let mut target = Target::python(&format!(
         "import os, signal, time
 signal.signal(signal.SIGCHLD, signal.SIG_IGN)
@@ -105,7 +107,7 @@ print('ready', flush=True)
 try: os.waitpid(child, 0)
 except ChildProcessError: pass
 print('done', flush=True); time.sleep(60)",
-        home.0.join("data").display()
+        disk.0.join("data").display()
     ));
     let recording = home.start(target.id(), &FAST);
     some_samples();

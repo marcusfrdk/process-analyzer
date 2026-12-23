@@ -1,9 +1,10 @@
 mod common;
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use common::*;
 use rustix::process::Signal;
@@ -36,6 +37,8 @@ fn invalid_usage_exits_with_2_and_saves_nothing() {
         &[][..],
         &["report"],
         &["report", "list", "--json"],
+        &["report", "list", "--html"],
+        &["compare"],
         &["help"],
         &["0"],
     ] {
@@ -463,6 +466,89 @@ fn reports_are_found_by_name_and_by_path() {
         list.err.contains("version 2") && !list.out.contains("2038"),
         "{list:?}"
     );
+}
+
+fn record(home: &Home, pid: u32, label: &str) -> String {
+    let before = home.files();
+    let pid = pid.to_string();
+    let args = [&pid, "--duration", "100ms", "--interval", "100ms"];
+    ended(home.run(&[&args[..], &["--label", label]].concat())).expect(0);
+    let mut new = home.files();
+    new.retain(|name| !before.contains(name));
+    new[0].trim_end_matches(".json").to_string()
+}
+
+/// What `pa` with these arguments writes to a terminal.
+fn on_screen(home: &Home, args: &[&str]) -> (String, Ended) {
+    let (mut window, path) = terminal();
+    let mut command = home.command();
+    command.args(args).stdout(open_terminal(&path));
+    command.env_remove("NO_COLOR").stderr(Stdio::piped());
+    let ended = Recording::new(&mut command).end();
+    rustix::io::ioctl_fionbio(&window, true).unwrap();
+    let mut shown = Vec::new();
+    let _ = window.read_to_end(&mut shown);
+    (String::from_utf8(shown).unwrap(), ended)
+}
+
+#[test]
+fn two_reports_are_compared() {
+    let home = Home::new("compare");
+    let target = Target::idle();
+    let before = record(&home, target.id(), "before");
+    let after = record(&home, target.id(), "after");
+
+    let with_latest = ended(home.run(&["compare", &before])).expect(0);
+    assert!(with_latest.err.is_empty(), "{with_latest:?}");
+    let lines: Vec<_> = with_latest.out.lines().collect();
+    assert!(lines[0].starts_with("before  sh ") && lines[1].starts_with("after  sh "));
+    assert!(lines[4].ends_with(" before      after     change"));
+    assert!(lines[5].starts_with("  Processes            1          1 "));
+    assert_eq!(lines.len(), 19, "{lines:#?}");
+
+    let path = home.reports().join(format!("{after}.json"));
+    let with_path = ended(home.run(&["compare", &before, path.to_str().unwrap()])).expect(0);
+    assert_eq!(with_path.out, with_latest.out);
+    let turned = ended(home.run(&["compare", &after, &before])).expect(0);
+    assert!(turned.out.starts_with("after  sh "));
+
+    let (shown, ended_there) = on_screen(&home, &["compare", &before]);
+    ended_there.expect(0);
+    assert_eq!(shown.replace("\r\n", "\n"), with_latest.out);
+
+    for same in [&["compare", "last"][..], &["compare", &before, &before]] {
+        let refused = ended(home.run(same)).expect(2);
+        assert_eq!(refused.err, "Both are the same report.\n");
+        assert!(refused.out.is_empty());
+    }
+    ended(home.run(&["compare", "1999"])).expect(1);
+}
+
+#[test]
+fn a_page_goes_to_a_file_and_never_to_the_screen() {
+    let home = Home::new("page");
+    let target = Target::idle();
+    record(&home, target.id(), "a <b>label</b>");
+    let page = ended(home.run(&["report", "last", "--html"])).expect(0);
+    assert!(page.err.is_empty() && page.out.starts_with("<!DOCTYPE html>\n"));
+    assert!(page.out.contains("<h1>a &lt;b&gt;label&lt;/b&gt;</h1>"));
+    assert!(page.out.ends_with("</html>\n"));
+
+    let (shown, refused) = on_screen(&home, &["report", "last", "--html"]);
+    assert_eq!(refused.err, "Add > report.html to save the page.\n");
+    refused.expect(2);
+    assert!(shown.is_empty());
+
+    for form in ["--html", "--json"] {
+        let mut command = home.command();
+        command.args(["report", "last", form]);
+        command.stdout(File::create("/dev/full").unwrap());
+        let full = ended(command.output().unwrap()).expect(1);
+        assert!(
+            full.err.starts_with("Cannot write the output: "),
+            "{full:?}"
+        );
+    }
 }
 
 #[test]
