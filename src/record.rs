@@ -25,6 +25,7 @@ use crate::report::{
 use crate::split::{self, Broken, Connection, User};
 use crate::store::{Failure, Store};
 use crate::timeline::{Group, Metric, Reading, Readings, Reason, Recorder, Sample};
+use crate::trace::{SystemCalls, Tracer};
 use crate::tree::{self, Tree};
 
 pub const OK: u8 = 0;
@@ -36,6 +37,7 @@ pub const NOT_OBSERVED: u8 = 3;
 const REST_AFTER_LOOK: u64 = 1000;
 /// Keeps weighing much memory below 1% of one CPU.
 const REST_AFTER_WEIGHING: u64 = 100;
+const REST_AFTER_READING_CALLS: u64 = 100;
 const EXIT_CAUSE_WAIT: Duration = Duration::from_secs(2);
 const EXIT_CAUSE_STEP: Duration = Duration::from_millis(20);
 /// One tick of the usual CPU clock, which hides anything shorter.
@@ -54,6 +56,7 @@ pub struct Options {
     pub output: Option<PathBuf>,
     pub quiet: bool,
     pub profile: bool,
+    pub trace: bool,
     pub account: Option<u32>,
 }
 
@@ -345,6 +348,7 @@ pub struct Closing {
     pub oom_kills: Vec<Reading<u64>>,
     pub collector: Option<Use>,
     pub profiling: Option<Profiling>,
+    pub calls: Option<SystemCalls>,
 }
 
 fn because(reason: StopReason) -> Stop {
@@ -385,11 +389,13 @@ struct Session<'a> {
     signals: &'a Signals,
     output: Output,
     profiler: Option<Profiler>,
+    tracer: Option<Tracer>,
     duration_ms: u64,
     ticks_per_second: u64,
     schedule: Schedule,
     looks: Pace,
     weighings: Pace,
+    call_readings: Pace,
     start: Now,
     taken: u64,
     announced_kills: Option<Reading<u64>>,
@@ -436,6 +442,10 @@ pub fn run(options: Options, user: Option<User>) -> u8 {
         Ok(pipe) => pipe.map(|(from, into)| (from.into(), into.into())).unzip(),
         Err(error) => return fail(FAILED, format!("cannot create a pipe: {error}")),
     };
+    let tracer = match options.trace.then(Tracer::start).transpose() {
+        Ok(tracer) => tracer,
+        Err(error) => return fail(FAILED, format!("--trace is not possible: {error}")),
+    };
     let output = match user {
         None => match Writer::new(options, start, None, stacks) {
             Ok(writer) => Output::Here(Box::new(writer)),
@@ -451,6 +461,7 @@ pub fn run(options: Options, user: Option<User>) -> u8 {
     let tree = Tree::new(target, group);
     let mut session = Session::new(name, tree, &signals, output, interval_ms, duration_ms);
     session.profiler = into_stacks.map(Profiler::new);
+    session.tracer = tracer;
     let ending = match session.begin() {
         Ok(()) => session.record(),
         Err(ending) => ending,
@@ -499,11 +510,13 @@ impl Session<'_> {
             signals,
             output,
             profiler: None,
+            tracer: None,
             duration_ms: duration_ms.unwrap_or(u64::MAX),
             ticks_per_second: rustix::param::clock_ticks_per_second(),
             schedule: Schedule::new(interval_ms),
             looks: Pace::new(REST_AFTER_LOOK),
             weighings: Pace::new(REST_AFTER_WEIGHING),
+            call_readings: Pace::new(REST_AFTER_READING_CALLS),
             start: now(),
             taken: 0,
             announced_kills: None,
@@ -656,6 +669,26 @@ impl Session<'_> {
         if let Some(profiler) = &mut self.profiler {
             profiler.tend(&self.tree);
         }
+        self.trace(at)
+    }
+
+    fn trace(&mut self, at: Now) -> Result<(), Ending> {
+        let Some(tracer) = &mut self.tracer else {
+            return Ok(());
+        };
+        tracer.follow(&self.tree);
+        let (t_ms, interval_ms) = (at.ms_since(&self.start), self.schedule.interval_ms);
+        if !self.call_readings.is_due(t_ms, interval_ms) {
+            return Ok(());
+        }
+        let begun_ns = read_clock(ClockId::ThreadCPUTime);
+        let calls = tracer.read();
+        let cpu_us = (read_clock(ClockId::ThreadCPUTime) - begun_ns).div_ceil(1000);
+        self.call_readings.done(t_ms, interval_ms, cpu_us);
+        match &mut self.output {
+            Output::Here(writer) => writer.note_calls(Some(calls)),
+            Output::There(connection) => connection.tell(calls).map_err(Ending::Broken)?,
+        }
         Ok(())
     }
 
@@ -684,6 +717,8 @@ impl Session<'_> {
         let at_ms = at.ms_since(&self.start);
         self.schedule.finish(at_ms.min(self.duration_ms));
         let has_exited = stop.reason == StopReason::TargetExited;
+        let tracer = self.tracer.take();
+        let calls = tracer.map(|tracer| tracer.stop(self.signals));
         let profiler = self.profiler.take();
         let profiling = profiler.map(|profiler| profiler.stop(has_exited, self.signals));
         if has_exited {
@@ -698,6 +733,7 @@ impl Session<'_> {
             oom_kills,
             collector: None,
             profiling,
+            calls,
         };
         match self.output {
             Output::Here(writer) => writer.finish(Some(closing)),
@@ -773,6 +809,7 @@ impl Writer {
                 container: start.container,
                 gpu: Gpu::default(),
                 profile: None,
+                system_calls: options.trace.then(SystemCalls::default),
             },
             store,
             panel: Panel::new(options.quiet),
@@ -888,6 +925,17 @@ impl Writer {
         {
             reader.profile.problem = Some(problem.clone());
             self.say(&format!("profiling stopped. {problem}"));
+        }
+    }
+
+    pub fn note_calls(&mut self, calls: Option<SystemCalls>) {
+        let Some(calls) = calls else { return };
+        let before = self.facts.system_calls.replace(calls);
+        let problem = |calls: &Option<SystemCalls>| calls.as_ref()?.problem.clone();
+        if let Some(problem) = problem(&self.facts.system_calls)
+            && before.is_none_or(|before| before.problem.is_none())
+        {
+            self.say(&format!("tracing stopped. {problem}"));
         }
     }
 
@@ -1035,6 +1083,7 @@ impl Writer {
                 }
                 self.collector = closing.collector;
                 self.note_profiling(closing.profiling);
+                self.note_calls(closing.calls);
                 End {
                     at_ms,
                     utc_ms: closing.at.utc_ms,
@@ -1193,6 +1242,7 @@ pub mod tests {
             output: Some(output),
             quiet: true,
             profile: false,
+            trace: false,
             account: None,
         }
     }

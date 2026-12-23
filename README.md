@@ -33,6 +33,7 @@ pa PID --duration 10m   # record for ten minutes
 sudo pa PID             # record a process that requires root
 sudo pa docker NAME     # record a Docker container
 sudo pa PID --profile   # also find the functions that use the CPU
+sudo pa PID --trace     # also time the system calls
 pa report last          # show the latest report
 pa report list          # list all reports
 pa compare ID           # compare a report with the latest one

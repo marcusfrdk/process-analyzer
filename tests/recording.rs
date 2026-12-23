@@ -780,7 +780,11 @@ fn the_panel_is_drawn_in_place_and_removed() {
     // A long path may wrap, so its line is looked at separately.
     let (before, path) = written.split_once("Saved /").unwrap();
     assert_eq!(path.matches('\n').count(), 1, "{path:?}");
-    let end = summary_lines(before);
+    let mut end = summary_lines(before);
+    // On a busy machine, a note can say that samples were skipped.
+    if end.len() > 18 && end[18].ends_with(" skipped") {
+        end.drain(17..19);
+    }
     assert_eq!(end.len(), 18, "{end:#?}");
     assert!(end[0].starts_with("my label  sh ") && end[0].ends_with(" s"));
     for (line, row) in end[3..].iter().zip(ROWS) {

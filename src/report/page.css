@@ -13,6 +13,8 @@ td:first-child, th:first-child { text-align: left; padding-left: 0 }
 .list th { width: 15% }
 .list th:first-child { width: 40% }
 .list td:first-child { white-space: normal }
+.calls th:first-child { width: 25% }
+.calls th:last-child, .calls td:last-child { width: 32%; text-align: left; white-space: normal }
 .rows td.in { padding-left: 18px }
 .rows .chart { width: 52%; padding-left: 28px; text-align: left }
 .flames { position: relative; margin: 10px 0 16px }

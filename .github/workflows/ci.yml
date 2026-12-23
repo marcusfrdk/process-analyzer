@@ -26,7 +26,7 @@ jobs:
       - run: cargo test --locked --workspace --no-fail-fast
       - name: Test with containers
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast --test docker -- --include-ignored --skip real_perf
+        run: cargo test --locked --no-fail-fast --test docker -- --include-ignored --skip real_
       - name: Install strace and perf
         if: ${{ !cancelled() }}
         run: |
@@ -44,6 +44,6 @@ jobs:
         run: |
           cargo build --release --locked
           sudo install target/release/pa /usr/local/bin/
-          sudo pa 1 --duration 2s --profile
+          sudo pa 1 --duration 2s --profile --trace
           pa report last
           sudo rm /usr/local/bin/pa

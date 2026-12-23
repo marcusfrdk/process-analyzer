@@ -579,8 +579,12 @@ fn real_sudo_passes_a_second_ctrl_c_on() {
 
 /// Without frame pointers, so that finding the callers takes more than those.
 fn hot(home: &Home) -> PathBuf {
-    let program = home.0.join("hot");
-    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/hot.c");
+    compiled(home, "hot")
+}
+
+fn compiled(home: &Home, name: &str) -> PathBuf {
+    let program = home.0.join(name);
+    let source = &format!("{}/tests/{name}.c", env!("CARGO_MANIFEST_DIR"));
     let mut compiler = Command::new("cc");
     compiler.args([
         "-O2",
@@ -671,4 +675,93 @@ fn real_perf_finds_programs_with_other_files() {
     let profile = profile(&home, &target);
     assert!(share(&profile, "burn") > 0.5);
     assert_eq!(profile["can_miss_callers"], true);
+}
+
+fn long_enough_to_be_seen() {
+    std::thread::sleep(Duration::from_secs(2));
+}
+
+fn call<'a>(report: &'a Value, name: &str) -> &'a Value {
+    let calls = report["system_calls"]["calls"].as_array().unwrap();
+    let mut calls = calls.iter();
+    calls.find(|call| call["name"] == name).expect(name)
+}
+
+fn is_traced(collector: u32) -> bool {
+    let name = format!("pa_{collector}");
+    let kernel = Path::new("/sys/kernel/tracing");
+    let events = fs::read_to_string(kernel.join("synthetic_events")).unwrap();
+    kernel.join("instances").join(&name).exists() || events.contains(&name)
+}
+
+#[test]
+#[ignore = "needs root and kernel tracing"]
+fn real_trace_counts_every_call() {
+    let home = Home::new("calls");
+    let mut target = Target::new(&mut Command::new(compiled(&home, "calls")));
+    let recording = home.start_unchecked(target.id(), &["--trace"], |_| {});
+    home.await_report();
+    long_enough_to_be_seen();
+    target.go_on();
+    target.await_line();
+    long_enough_to_be_seen();
+    let collector = recording.id();
+    assert!(is_traced(collector));
+    recording.signal(Signal::INT);
+    let ended = recording.end().expect(0);
+    assert!(!is_traced(collector));
+
+    let report = home.report();
+    let errors = serde_json::json!({"ENOENT": 2000});
+    assert_eq!(call(&report, "openat")["calls"], 2000);
+    assert_eq!(call(&report, "openat")["errors"], errors);
+    let read = call(&report, "read");
+    // With the two that wait for a line.
+    assert_eq!(read["calls"], 2002);
+    assert_eq!(read["errors"], serde_json::json!({}));
+    assert_eq!(report["system_calls"]["without_time"], 0);
+    assert_eq!(report["system_calls"]["problem"], Value::Null);
+    let line = format!("\n  {:22}{:>11}{:>11}", "read", "2,002", "0");
+    assert!(ended.out.contains(&line), "{}", ended.out);
+}
+
+#[test]
+#[ignore = "needs root and kernel tracing"]
+fn real_trace_times_a_call_that_never_returns() {
+    let home = Home::new("waits");
+    let target = Target::idle();
+    let args = ["--trace", "--duration", "3s"];
+    let recording = home.start_unchecked(target.id(), &args, |_| {});
+    recording.end().expect(0);
+    let report = home.report();
+    let read = call(&report, "read");
+    assert_eq!(read["calls"], 1);
+    let seconds = read["time_ns"].as_f64().unwrap() / 1e9;
+    let recorded = report["duration_ms"].as_f64().unwrap() / 1e3;
+    assert!(
+        (recorded - 1.0..recorded + 1.0).contains(&seconds),
+        "{read}"
+    );
+}
+
+#[test]
+#[ignore = "needs root and kernel tracing"]
+fn real_trace_leaves_nothing_in_the_kernel() {
+    let home = Home::new("trace-killed");
+    let target = Target::idle();
+    let recording = home.start_unchecked(target.id(), &["--trace"], |_| {});
+    home.await_report();
+    long_enough_to_be_seen();
+    let collector = recording.id();
+    assert!(is_traced(collector));
+    recording.signal(Signal::KILL);
+    recording.end();
+    wait_for("the kernel is as before", || {
+        (!is_traced(collector)).then_some(())
+    });
+    let report = wait_for("the writer ends", || {
+        let report = home.report();
+        (report["state"] == "incomplete").then_some(report)
+    });
+    assert_eq!(call(&report, "read")["calls"], 1);
 }

@@ -33,7 +33,7 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 const STEP: Duration = Duration::from_millis(5);
 
 /// Only root can change what is in these.
-const FOLDERS: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const FOLDERS: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// What perf says if one of many processes has just ended.
 const ONE_IS_GONE: &str = "No such process";
 const LATE: &str = "perf did not finish in time";

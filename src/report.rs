@@ -19,6 +19,7 @@ use crate::timeline::{
     Event, Exe, LISTED, Limits, Loss, METRICS, Metric, Peak, Point, Reading, Reason, Recorder,
     SLOTS, Slot, Stat, Values,
 };
+use crate::trace::{Call, SystemCalls};
 
 /// Since version 2, the figures include child processes.
 pub const SCHEMA_VERSION: u64 = 2;
@@ -467,6 +468,9 @@ pub struct Report {
     /// Only with `--profile`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
+    /// Only with `--trace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_calls: Option<SystemCalls>,
     pub host: Host,
     pub slot_fields: Vec<Name>,
     pub timeline: Vec<TimelineSlot>,
@@ -482,6 +486,7 @@ pub struct Facts {
     pub container: Option<docker::Container>,
     pub gpu: Gpu,
     pub profile: Option<Profile>,
+    pub system_calls: Option<SystemCalls>,
 }
 
 pub struct End {
@@ -632,6 +637,7 @@ impl Report {
             container: facts.container.clone().map(|is| container(is, recorder)),
             gpu: Some(facts.gpu.clone()),
             profile: facts.profile.clone(),
+            system_calls: facts.system_calls.clone(),
             host: Host {
                 totals: named(true).collect(),
                 timeline: slots(true),
@@ -941,6 +947,22 @@ pub fn length(ms: u64) -> String {
     parts.join(" ")
 }
 
+/// Short enough for a column, unlike `length`.
+fn time(ns: f64) -> String {
+    let units = [
+        ("h", 3.6e12),
+        ("min", 6e10),
+        ("s", 1e9),
+        ("ms", 1e6),
+        ("µs", 1e3),
+    ];
+    match units.into_iter().find(|(_, size)| ns >= *size) {
+        Some((unit, size)) => format!("{} {unit}", count(ns / size)),
+        None if ns > 0.0 => "<1 µs".into(),
+        None => "0".into(),
+    }
+}
+
 fn interval(report: &Report) -> String {
     match report.settings.interval_ms {
         ms @ ..1000 => format!("{ms} ms"),
@@ -984,8 +1006,13 @@ const FUNCTIONS: &str = "CPU time per function";
 const FUNCTION_HEADS: [&str; 2] = ["own", "total"];
 const FUNCTION_COLUMN: usize = NAME_COLUMN + 2 * COLUMN;
 const MOST_FUNCTIONS: usize = 10;
+const CALLS: &str = "System calls";
+const CALL_HEADS: [&str; 3] = ["calls", "failed", "time"];
+const MOST_CALLS: usize = 10;
 type Shares = [String; LISTED.len()];
 type FunctionListing = (Vec<(String, [String; 2])>, Option<String>);
+/// The name, the figures and the errors.
+type CallRow = (String, [String; 3], String);
 type Listing<'a> = (Vec<(&'a Process, Shares)>, Option<Shares>);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1455,6 +1482,7 @@ impl Report {
         lines.extend(table(&["mean", "max", "last"], &self.rows(), width));
         lines.extend(self.process_list(width));
         lines.extend(self.function_list(width));
+        lines.extend(self.call_list(width));
         let notes = self.notes(view);
         if !notes.is_empty() {
             lines.push(Line::default());
@@ -1591,6 +1619,87 @@ impl Report {
         lines
     }
 
+    /// The calls that took the longest, and all others together.
+    fn call_rows(&self, most: usize) -> Option<Vec<CallRow>> {
+        let calls = &self.system_calls.as_ref()?.calls;
+        let row = |call: &Call| {
+            let mut errors: Vec<_> = call.errors.iter().collect();
+            errors.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+            let errors = errors.into_iter();
+            let errors = errors.map(|(name, times)| format!("{name} {}", count(*times as f64)));
+            let figures = [
+                count(call.calls as f64),
+                count(call.failed() as f64),
+                time(call.time_ns as f64),
+            ];
+            let errors = errors.collect::<Vec<_>>().join(", ");
+            (call.name.clone(), figures, errors)
+        };
+        let (shown, rest) = calls.split_at(calls.len().min(most));
+        let mut others = Call {
+            name: "Others".into(),
+            ..Call::default()
+        };
+        for call in rest {
+            others.calls = others.calls.saturating_add(call.calls);
+            others.time_ns = others.time_ns.saturating_add(call.time_ns);
+            for (error, times) in &call.errors {
+                let sum = others.errors.entry(error.clone()).or_default();
+                *sum = sum.saturating_add(*times);
+            }
+        }
+        let others = (!rest.is_empty()).then_some(&others);
+        Some(shown.iter().chain(others).map(row).collect())
+    }
+
+    fn call_basis(&self) -> Option<String> {
+        let SystemCalls {
+            calls,
+            without_time,
+            has_32_bit_program,
+            problem,
+        } = self.system_calls.as_ref()?;
+        let all: f64 = calls.iter().map(|call| call.calls as f64).sum();
+        let mut parts = vec![match all {
+            1.0 => "1 call".into(),
+            _ => format!("{} calls", count(all)),
+        }];
+        if self.duration_ms > 0 && problem.is_none() {
+            let per_second = all * 1000.0 / self.duration_ms as f64;
+            parts.push(format!("{} per second", count(per_second)));
+        }
+        if *without_time > 0 {
+            let share = *without_time as f64 * 100.0 / all.max(1.0);
+            parts.push(format!("{} without a time", percent(share.min(100.0))));
+        }
+        if *has_32_bit_program {
+            parts.push("names of 32-bit programs are wrong".into());
+        }
+        Some(parts.join(" · "))
+    }
+
+    fn call_list(&self, width: usize) -> Vec<Line> {
+        let (Some(rows), Some(basis)) = (self.call_rows(MOST_CALLS), self.call_basis()) else {
+            return Vec::new();
+        };
+        let heads = CALL_HEADS.map(String::from);
+        let mut lines = vec![
+            Line::default(),
+            listed(Style::Dim, CALLS.into(), NAME_COLUMN, heads, width),
+        ];
+        for (name, figures, errors) in rows {
+            let name = fit(&escape(&name), NAME_COLUMN);
+            let mut line = listed(Style::Plain, name, NAME_COLUMN, figures, width);
+            let room = width.saturating_sub(2 + NAME_COLUMN + 3 * COLUMN + 2);
+            if room >= NARROWEST_CHART && !errors.is_empty() {
+                line.add(Style::Dim, format!("  {}", fit(&escape(&errors), room)));
+            }
+            lines.push(line);
+        }
+        lines.push(Line::new(Style::Dim, format!("  {basis}")));
+        lines
+    }
+
     fn notes(&self, view: &View) -> Vec<(Style, String)> {
         let mut notes = Vec::new();
         let mut alert = |text: String| notes.push((Style::Alert, text));
@@ -1627,6 +1736,10 @@ impl Report {
         let profile = self.profile.as_ref();
         if profile.is_some_and(|profile| profile.problem.is_some()) {
             notes.push((Style::Alert, "Profiling stopped early".into()));
+        }
+        let calls = self.system_calls.as_ref();
+        if calls.is_some_and(|calls| calls.problem.is_some()) {
+            notes.push((Style::Alert, "Tracing stopped early".into()));
         }
 
         let container = self.container.as_ref();
@@ -1779,6 +1892,7 @@ pub mod tests {
             container: None,
             gpu: Gpu::default(),
             profile: None,
+            system_calls: None,
         }
     }
 
@@ -2868,7 +2982,56 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
     }
 
     #[test]
+    fn system_calls_are_listed_by_their_time() {
+        let mut report = family();
+        report.system_calls = Some(crate::trace::tests::system_calls());
+        report.duration_ms = 5000;
+        let text = summary(&report);
+        let list = "
+  System calls                calls     failed       time
+  clock_nanosleep               100          0     106 ms
+  openat                      1,003      1,002     2.4 ms  ENOENT 1,000, EACCES…
+  read                        1,001          0     620 µs
+  number 999                      1          0          0
+  2,105 calls · 421 per second\n";
+        assert!(text.contains(list), "{text}");
+        assert!(!text.contains("Tracing"));
+
+        let calls = report.system_calls.as_mut().unwrap();
+        for number in 0..8 {
+            calls.calls.push(crate::trace::Call {
+                name: format!("rare{number}"),
+                calls: 2,
+                time_ns: 1_000,
+                errors: BTreeMap::from([("EINTR".into(), 1)]),
+            });
+        }
+        (calls.without_time, calls.has_32_bit_program) = (1060, true);
+        calls.problem = Some("cannot read".into());
+        let text = summary(&report);
+        let others = "\n  Others                          4          2       2 µs  EINTR 2\n";
+        assert!(text.contains(others), "{text}");
+        let basis = "\n  2,121 calls · 50% without a time · names of 32-bit programs are wrong\n";
+        assert!(text.contains(basis), "{text}");
+        assert!(text.contains("\n  Tracing stopped early\n"), "{text}");
+        let json = report.to_json();
+        assert_eq!(Report::parse(json.as_bytes()).unwrap().to_json(), json);
+        for width in [40, 57, 66, 67, 80, 200] {
+            let list = report.call_list(width);
+            for line in &list[..list.len() - 1] {
+                assert!(line.width() <= width, "{width}: {}", line.text(false));
+            }
+        }
+    }
+
+    #[test]
     fn figures_are_readable() {
+        assert_eq!(
+            [0.0, 9.0, 1500.0, 2.4e6, 9.3e9, 9e10, 5.4e12].map(time),
+            [
+                "0", "<1 µs", "1.5 µs", "2.4 ms", "9.3 s", "1.5 min", "1.5 h"
+            ]
+        );
         let sizes = [
             0.0,
             0.2,

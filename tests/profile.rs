@@ -247,3 +247,19 @@ fn profiling_needs_root_and_perf() {
     assert_eq!(refused.err, line);
     assert!(home.files().is_empty());
 }
+
+#[test]
+fn tracing_needs_root() {
+    let home = Home::new("trace-needs");
+    let target = Target::idle();
+    let pid = target.id().to_string();
+    let refused = ended(home.run(&[&pid, "--trace"])).expect(3);
+    assert_eq!(refused.err, "--trace requires root. Use sudo.\n");
+    let mut command = home.command();
+    command.args([&pid, "--trace"]);
+    rehearse(&mut command);
+    let refused = ended(command.output().unwrap()).expect(1);
+    let line = "--trace needs kernel tracing, which is not available here.\n";
+    assert_eq!(refused.err, line);
+    assert!(home.files().is_empty());
+}

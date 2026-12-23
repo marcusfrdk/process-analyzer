@@ -913,6 +913,13 @@ pub fn cost_of(pid: u32) -> Option<(u64, u64)> {
     Some((ticks, peak.unwrap_or(0)))
 }
 
+pub fn is_32_bit(pid: u32) -> bool {
+    let mut start = [0; 5];
+    let program = std::fs::File::open(format!("/proc/{pid}/exe"));
+    let read = program.and_then(|mut program| program.read_exact(&mut start));
+    read.is_ok() && start == *b"\x7fELF\x01"
+}
+
 /// Whether all program code of a process comes from files that this process
 /// finds under the same path. Only root can tell. Not so in most containers, or
 /// after an update.

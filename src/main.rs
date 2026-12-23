@@ -12,6 +12,7 @@ mod report;
 mod split;
 mod store;
 mod timeline;
+mod trace;
 mod tree;
 
 use std::ffi::{OsStr, OsString};
@@ -29,11 +30,10 @@ use report::{Report, compare, print_error, print_lines, print_out, say};
 use split::Role;
 
 const USAGE_LINES: &str = "pa PID [--duration TIME] [--interval TIME] [--label TEXT]
-              [--output FILE] [--quiet] [--profile]
+              [--output FILE] [--quiet] [--profile] [--trace]
        pa docker NAME [the same options]
        pa report list
-       pa report last [--json|--html]
-       pa report ID|PATH [--json|--html]
+       pa report last|ID|PATH [--json|--html]
        pa compare BEFORE [AFTER]
        pa --help | --version";
 
@@ -101,6 +101,10 @@ struct Recording {
     /// Also find the functions that use the CPU, with sudo
     #[arg(long)]
     profile: bool,
+
+    /// Also time the system calls, with sudo. Slows it down
+    #[arg(long)]
+    trace: bool,
 }
 
 #[derive(Subcommand)]
@@ -108,7 +112,7 @@ enum Command {
     /// Record a Docker container
     #[command(
         override_usage = "pa docker NAME [--duration TIME] [--interval TIME] [--label TEXT]
-                      [--output FILE] [--quiet] [--profile]"
+                      [--output FILE] [--quiet] [--profile] [--trace]"
     )]
     Docker {
         /// Its name, its ID, or the beginning of the ID
@@ -272,18 +276,9 @@ fn main() -> ExitCode {
         (None, Some(pid)) => (Which::Process(pid), cli.recording),
         (None, None) => return ExitCode::from(USAGE),
     };
-    if recording.profile {
-        match role {
-            Role::Ordinary => {
-                say("--profile requires root. Use sudo.");
-                return ExitCode::from(NOT_OBSERVED);
-            }
-            Role::Root(_) if !profile::is_possible() => {
-                say("--profile needs perf, which is not installed for this kernel.");
-                return ExitCode::from(FAILED);
-            }
-            _ => {}
-        }
+    if let Err((status, line)) = check(&recording, &role) {
+        say(line);
+        return ExitCode::from(status);
     }
     let options = Options {
         which,
@@ -293,6 +288,7 @@ fn main() -> ExitCode {
         output: recording.output,
         quiet: recording.quiet,
         profile: recording.profile,
+        trace: recording.trace,
         account,
     };
     ExitCode::from(match role {
@@ -301,6 +297,24 @@ fn main() -> ExitCode {
         Role::Copy(_) => split::write(options),
         Role::GpuReader => gpu::serve(),
     })
+}
+
+/// Whether the tools of the full suite can be used.
+fn check(recording: &Recording, role: &Role) -> Result<(), (u8, &'static str)> {
+    let Recording { profile, trace, .. } = *recording;
+    match role {
+        Role::Ordinary if profile => Err((NOT_OBSERVED, "--profile requires root. Use sudo.")),
+        Role::Ordinary if trace => Err((NOT_OBSERVED, "--trace requires root. Use sudo.")),
+        Role::Root(_) if profile && !profile::is_possible() => Err((
+            FAILED,
+            "--profile needs perf, which is not installed for this kernel.",
+        )),
+        Role::Root(_) if trace && !trace::is_possible() => Err((
+            FAILED,
+            "--trace needs kernel tracing, which is not available here.",
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn open_report(account: Option<u32>, which: &OsStr) -> Result<(Report, String), String> {

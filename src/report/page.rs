@@ -193,6 +193,17 @@ impl Report {
             list += &format!("</table>\n<small>{basis}</small>\n");
         }
 
+        if let (Some(rows), Some(basis)) = (self.call_rows(usize::MAX), self.call_basis()) {
+            let heads = cells("th", &CALL_HEADS);
+            list += &format!("<h2>{CALLS}</h2>\n<table class=\"list calls\">\n");
+            list += &format!("<tr><th></th>{heads}<th>errors</th></tr>\n");
+            for (name, figures, errors) in rows {
+                let (name, errors) = (cells("td", &[name]), cells("td", &[errors]));
+                list += &format!("<tr>{name}{}{errors}</tr>\n", cells("td", &figures));
+            }
+            list += &format!("</table>\n<small>{basis}</small>\n");
+        }
+
         let mut notes = String::new();
         for (style, note) in self.notes(view) {
             let class = match style {
@@ -231,6 +242,7 @@ mod tests {
     use crate::profile::{Frame, Function};
     use crate::timeline::Part;
     use crate::timeline::tests::{FAILED, add_container, add_group, part, recorder};
+    use crate::trace::{Call, SystemCalls};
     use serde_json::json;
 
     fn page(report: &Report) -> String {
@@ -312,6 +324,14 @@ mod tests {
                 file: Some(text.into()),
             };
         }
+        report.system_calls = Some(SystemCalls {
+            calls: vec![Call {
+                name: text.into(),
+                errors: [(text.into(), 1)].into(),
+                ..Call::default()
+            }],
+            ..SystemCalls::default()
+        });
         report
     }
 
@@ -362,8 +382,12 @@ mod tests {
             assert_eq!(count(&page), count(&harmless), "{mark}");
         }
         // The title, the heading, the target, the child and the version, three in
-        // each of five frames, and two for each of two functions.
-        assert_eq!(page.matches("&lt;/title&gt;").count(), 5 + 5 * 3 + 2 * 2);
+        // each of five frames, two for each of two functions, and a system call
+        // with its error.
+        assert_eq!(
+            page.matches("&lt;/title&gt;").count(),
+            5 + 5 * 3 + 2 * 2 + 2
+        );
         assert!(page.contains(r"&amp;lt;\u{202e}\u{1b}\n"));
         assert!(!page.contains(|c| c != '\n' && is_deceptive(c)));
     }

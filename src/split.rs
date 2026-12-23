@@ -24,6 +24,7 @@ use crate::record::{
     Closing, Ending, FAILED, OK, Options, Signals, Start, Taken, USAGE, Writer, stopped_too_early,
 };
 use crate::report::say;
+use crate::trace::SystemCalls;
 
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(30);
 const READY_LIMIT: Duration = Duration::from_secs(10);
@@ -172,6 +173,8 @@ impl User {
 enum Message {
     Start(Box<Start>),
     Sample(Box<Taken>),
+    /// Not part of a sample, which can already fill a message.
+    Calls(SystemCalls),
     End(Box<Closing>),
     Cancel(u8),
 }
@@ -315,6 +318,11 @@ impl Connection {
             self.dropped += 1;
         }
         Ok(())
+    }
+
+    /// If there is no room, the next one says the same and more.
+    pub fn tell(&mut self, calls: SystemCalls) -> Result<(), Broken> {
+        self.send(&Message::Calls(calls)).map(drop)
     }
 
     fn deliver(
@@ -551,6 +559,7 @@ fn serve(socket: &OwnedFd, options: Options) -> u8 {
                     return FAILED;
                 }
             }
+            Some(Message::Calls(calls)) => writer.note_calls(Some(calls)),
             Some(Message::End(closing)) => return writer.finish(Some(*closing)),
             Some(Message::Cancel(status)) => return status,
             Some(Message::Start(_)) | None => return writer.finish(None),
@@ -661,6 +670,7 @@ mod tests {
                 &format!("read_bytes: 0\nwrite_bytes: {number}000\ncancelled_write_bytes: 0\n"),
             );
         }
+        messages.push(Message::Calls(crate::trace::tests::system_calls()));
         messages.push(Message::End(Box::new(Closing {
             at,
             stop: serde_json::from_str(r#"{"reason": "interrupt", "exit": null}"#).unwrap(),
@@ -670,6 +680,7 @@ mod tests {
             oom_kills: Vec::new(),
             collector: None,
             profiling: None,
+            calls: None,
         })));
         messages
     }
@@ -704,6 +715,7 @@ mod tests {
                 Message::End(closing) => {
                     assert_eq!(writer.take().unwrap().finish(Some(*closing)), OK);
                 }
+                Message::Calls(calls) => writer.as_mut().unwrap().note_calls(Some(calls)),
                 Message::Cancel(_) => unreachable!(),
             }
         }

@@ -1,9 +1,9 @@
 //! Those that start containers are off by default. They build their own image,
 //! so nothing is downloaded, and remove it and the containers afterwards:
 //!
-//!     cargo test --test docker -- --include-ignored --skip real_perf
+//!     cargo test --test docker -- --include-ignored --skip real_
 //!
-//! The `real_perf` test also needs root and perf.
+//! The `real_` tests also need root, and perf or kernel tracing.
 //!
 //! With `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo`, the same tests
 //! record containers that require root.
@@ -492,4 +492,23 @@ fn real_perf_knows_the_functions_of_a_container() {
     assert!(names.any(|name| name == "burn"), "{functions:?}");
     assert_eq!(profile["problem"], Value::Null);
     assert!(profile["stacks"].as_u64().unwrap() >= 50, "{}", ended.out);
+}
+
+#[test]
+#[ignore = "needs Docker, root and kernel tracing"]
+fn real_trace_follows_every_process_of_a_container() {
+    let home = Home::new("docker-trace");
+    let mut image = Image::new(&home, "trace");
+    let name = image.start(&[], &[]);
+    let recording = start(&home, &name, &["--trace"], |_| {});
+    home.await_report();
+    docker(&["exec", &name, "/pa-test", "burn", "2500"]);
+    recording.signal(Signal::INT);
+    recording.end().expect(0);
+    let calls = &home.report()["system_calls"];
+    assert_eq!(calls["problem"], Value::Null);
+    let calls = calls["calls"].as_array().unwrap();
+    // The first process only waits.
+    let mut names = calls.iter().map(|call| &call["name"]);
+    assert!(names.any(|name| name == "exit_group"), "{calls:?}");
 }
