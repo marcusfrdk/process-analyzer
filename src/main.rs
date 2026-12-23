@@ -6,6 +6,7 @@ compile_error!(
 mod docker;
 mod gpu;
 mod linux;
+mod profile;
 mod record;
 mod report;
 mod split;
@@ -23,12 +24,12 @@ use clap::error::ErrorKind;
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, value_parser};
 use jiff::tz::TimeZone;
 
-use record::{FAILED, OK, Options, USAGE, Which};
+use record::{FAILED, NOT_OBSERVED, OK, Options, USAGE, Which};
 use report::{Report, compare, print_error, print_lines, print_out, say};
 use split::Role;
 
 const USAGE_LINES: &str = "pa PID [--duration TIME] [--interval TIME] [--label TEXT]
-              [--output FILE] [--quiet]
+              [--output FILE] [--quiet] [--profile]
        pa docker NAME [the same options]
        pa report list
        pa report last [--json|--html]
@@ -96,6 +97,10 @@ struct Recording {
     /// Hide the live panel
     #[arg(long)]
     quiet: bool,
+
+    /// Also find the functions that use the CPU, with sudo
+    #[arg(long)]
+    profile: bool,
 }
 
 #[derive(Subcommand)]
@@ -103,7 +108,7 @@ enum Command {
     /// Record a Docker container
     #[command(
         override_usage = "pa docker NAME [--duration TIME] [--interval TIME] [--label TEXT]
-                      [--output FILE] [--quiet]"
+                      [--output FILE] [--quiet] [--profile]"
     )]
     Docker {
         /// Its name, its ID, or the beginning of the ID
@@ -267,6 +272,19 @@ fn main() -> ExitCode {
         (None, Some(pid)) => (Which::Process(pid), cli.recording),
         (None, None) => return ExitCode::from(USAGE),
     };
+    if recording.profile {
+        match role {
+            Role::Ordinary => {
+                say("--profile requires root. Use sudo.");
+                return ExitCode::from(NOT_OBSERVED);
+            }
+            Role::Root(_) if !profile::is_possible() => {
+                say("--profile needs perf, which is not installed for this kernel.");
+                return ExitCode::from(FAILED);
+            }
+            _ => {}
+        }
+    }
     let options = Options {
         which,
         duration_ms: recording.duration,
@@ -274,6 +292,7 @@ fn main() -> ExitCode {
         label: recording.label.map(text),
         output: recording.output,
         quiet: recording.quiet,
+        profile: recording.profile,
         account,
     };
     ExitCode::from(match role {

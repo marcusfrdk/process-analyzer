@@ -1,15 +1,19 @@
 use std::ffi::OsStr;
-use std::io::Error;
+use std::io::{Error, IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustix::cmsg_space;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::net::{
-    AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, recv, send, socketpair,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recv, recvmsg, send, sendmsg,
+    socketpair,
 };
 use rustix::thread::{CapabilitySet, CapabilitySets, set_capabilities, set_no_new_privs};
 use serde::{Deserialize, Serialize};
@@ -189,7 +193,12 @@ pub struct Connection {
 
 impl Connection {
     /// An error is the exit status. What went wrong has been said.
-    pub fn open(user: &User, start: Start, signals: &Signals) -> Result<Connection, u8> {
+    pub fn open(
+        user: &User,
+        start: Start,
+        stacks: Option<OwnedFd>,
+        signals: &Signals,
+    ) -> Result<Connection, u8> {
         let started = pair().and_then(|(ours, theirs)| {
             let writer = user.copy().stdin(theirs).spawn()?;
             Ok((ours, writer))
@@ -207,7 +216,7 @@ impl Connection {
         let deadline = Instant::now() + READY_LIMIT;
         let start = Message::Start(Box::new(start));
         let ready = connection
-            .deliver(&start, deadline, signals)
+            .begin(&start, stacks)
             .map_err(Ending::Broken)
             .and_then(|()| connection.wait_until_ready(deadline, signals));
         match ready {
@@ -257,6 +266,20 @@ impl Connection {
             None => Ok(()),
             Some(_) => Err(Broken::Misbehaved),
         }
+    }
+
+    /// The first message, which can hand over a pipe.
+    fn begin(&self, start: &Message, stacks: Option<OwnedFd>) -> Result<(), Broken> {
+        let start = serde_json::to_vec(start).map_err(|_| Broken::Gone)?;
+        let stacks: Vec<_> = stacks.iter().map(AsFd::as_fd).collect();
+        let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(1))];
+        let mut passed = SendAncillaryBuffer::new(&mut space);
+        if !stacks.is_empty() {
+            passed.push(SendAncillaryMessage::ScmRights(&stacks));
+        }
+        let start = [IoSlice::new(&start)];
+        let sent = sendmsg(&self.socket, &start, &mut passed, SendFlags::NOSIGNAL);
+        sent.map(|_| ()).map_err(|_| Broken::Gone)
     }
 
     /// Returns false if the queue is full.
@@ -417,6 +440,19 @@ pub fn events(socket: &OwnedFd, wanted: PollFlags, wait: Option<Duration>) -> Po
     }
 }
 
+/// Whether something can be read from each of them, or its other end is gone.
+pub fn events_of<const N: usize>(from: [Option<&OwnedFd>; N], wait: Option<Duration>) -> [bool; N] {
+    let known = from.iter().flatten();
+    let mut fds: Vec<_> = known.map(|fd| PollFd::new(*fd, PollFlags::IN)).collect();
+    let wait = wait.and_then(|wait| Timespec::try_from(wait).ok());
+    let is_done = poll(&mut fds, wait.as_ref()).is_ok();
+    let mut fds = fds.iter();
+    from.map(|fd| {
+        let fd = fd.and_then(|_| fds.next());
+        is_done && fd.is_some_and(|fd| !fd.revents().is_empty())
+    })
+}
+
 pub fn is_open(socket: &OwnedFd) -> bool {
     let closed = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
     !events(socket, PollFlags::empty(), Some(Duration::ZERO)).intersects(closed)
@@ -462,20 +498,34 @@ pub fn write(options: Options) -> u8 {
     }
 }
 
+/// The first message can hand over a pipe.
+fn receive(socket: &OwnedFd, buffer: &mut [u8]) -> Option<(Message, Option<OwnedFd>)> {
+    let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(1))];
+    let mut passed = RecvAncillaryBuffer::new(&mut space);
+    let flags = RecvFlags::CMSG_CLOEXEC;
+    let received = loop {
+        match recvmsg(socket, &mut [IoSliceMut::new(buffer)], &mut passed, flags) {
+            Err(Errno::INTR) => {}
+            received => break received.ok()?,
+        }
+    };
+    let pipe = passed.drain().find_map(|message| match message {
+        RecvAncillaryMessage::ScmRights(mut pipes) => pipes.next(),
+        _ => None,
+    });
+    Some((
+        serde_json::from_slice(&buffer[..received.bytes]).ok()?,
+        pipe,
+    ))
+}
+
 fn serve(socket: &OwnedFd, options: Options) -> u8 {
     let mut buffer = vec![0; LARGEST_MESSAGE];
-    let mut receive = || loop {
-        return match recv(socket, buffer.as_mut_slice(), RecvFlags::empty()) {
-            Ok((length, _)) => serde_json::from_slice(&buffer[..length]).ok(),
-            Err(Errno::INTR) => continue,
-            Err(_) => None,
-        };
-    };
-    let Some(Message::Start(start)) = receive() else {
+    let Some((Message::Start(start), stacks)) = receive(socket, &mut buffer) else {
         return FAILED;
     };
     let connection = socket.try_clone().map_err(|error| error.to_string());
-    let writer = connection.and_then(|socket| Writer::new(options, *start, Some(socket)));
+    let writer = connection.and_then(|socket| Writer::new(options, *start, Some(socket), stacks));
     let mut writer = match writer {
         Ok(writer) => writer,
         Err(line) => {
@@ -487,13 +537,14 @@ fn serve(socket: &OwnedFd, options: Options) -> u8 {
         return FAILED;
     }
     loop {
-        if events(socket, PollFlags::IN, Some(Duration::ZERO)).is_empty() {
+        if !writer.wait_for_message(socket, Some(Duration::ZERO)) {
             let wait = writer.show();
-            if events(socket, PollFlags::IN, wait).is_empty() {
+            if !writer.wait_for_message(socket, wait) {
                 continue;
             }
         }
-        match receive() {
+        let message = receive(socket, &mut buffer).map(|(message, _)| message);
+        match message {
             Some(Message::Sample(taken)) => {
                 if let Err(line) = writer.take(*taken) {
                     writer.say(&line);
@@ -602,6 +653,7 @@ mod tests {
                 },
                 graphics: seen.look.map(|look| look.graphics),
                 collector: None,
+                profiling: None,
             })));
             at = at.later(100);
             fake.write(
@@ -617,6 +669,7 @@ mod tests {
             dropped: 0,
             oom_kills: Vec::new(),
             collector: None,
+            profiling: None,
         })));
         messages
     }
@@ -645,7 +698,7 @@ mod tests {
         for message in messages {
             match message {
                 Message::Start(start) => {
-                    writer = Writer::new(options(here.clone()), *start, None).ok();
+                    writer = Writer::new(options(here.clone()), *start, None, None).ok();
                 }
                 Message::Sample(taken) => writer.as_mut().unwrap().take(*taken).unwrap(),
                 Message::End(closing) => {

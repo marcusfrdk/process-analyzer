@@ -6,6 +6,7 @@ Records the CPU, memory, threads, file descriptors, disk I/O and NVIDIA GPU use 
 
 - 64-bit Linux, kernel 5.3 or newer
 - Rust (stable)
+- `perf`, only for `--profile`
 
 ## Installation
 
@@ -31,6 +32,7 @@ pa PID                  # record until Ctrl+C
 pa PID --duration 10m   # record for ten minutes
 sudo pa PID             # record a process that requires root
 sudo pa docker NAME     # record a Docker container
+sudo pa PID --profile   # also find the functions that use the CPU
 pa report last          # show the latest report
 pa report list          # list all reports
 pa compare ID           # compare a report with the latest one

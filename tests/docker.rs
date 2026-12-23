@@ -1,7 +1,9 @@
 //! Those that start containers are off by default. They build their own image,
 //! so nothing is downloaded, and remove it and the containers afterwards:
 //!
-//!     cargo test --test docker -- --include-ignored
+//!     cargo test --test docker -- --include-ignored --skip real_perf
+//!
+//! The `real_perf` test also needs root and perf.
 //!
 //! With `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo`, the same tests
 //! record containers that require root.
@@ -474,4 +476,20 @@ fn a_container_of_root_requires_root() {
     let note = "\n  1 process requires root, included only in CPU and memory\n";
     assert!(ended.out.contains(note), "{}", ended.out);
     assert_eq!(total(&home.report(), "processes", "last"), 1.0);
+}
+
+#[test]
+#[ignore = "needs Docker, root and perf"]
+fn real_perf_knows_the_functions_of_a_container() {
+    let home = Home::new("docker-perf");
+    let mut image = Image::new(&home, "perf");
+    let name = image.start(&[], &["burn", "600000"]);
+    let args = [&FAST[..], &["--profile", "--duration", "5s"]].concat();
+    let ended = start(&home, &name, &args, |_| {}).end().expect(0);
+    let profile = &home.report()["profile"];
+    let functions = profile["functions"].as_array().unwrap();
+    let mut names = functions.iter().map(|function| &function["name"]);
+    assert!(names.any(|name| name == "burn"), "{functions:?}");
+    assert_eq!(profile["problem"], Value::Null);
+    assert!(profile["stacks"].as_u64().unwrap() >= 50, "{}", ended.out);
 }

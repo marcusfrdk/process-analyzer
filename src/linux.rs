@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::{ErrorKind, Read, Seek};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -723,6 +727,7 @@ pub enum NoContainer {
 /// Where the kernel adds up what a container uses.
 #[derive(Debug)]
 pub struct ControlGroup {
+    name: String,
     folder: OwnedFd,
     /// Becomes ready when something was killed, until it is read again.
     events: Result<File, Errno>,
@@ -738,17 +743,25 @@ impl ControlGroup {
             return Err(NoContainer::Version1);
         }
         let path = whole_group(path, id).ok_or(NoContainer::Elsewhere)?;
-        ControlGroup::open(&format!("/sys/fs/cgroup{path}")).ok_or(NoContainer::Version1)
+        ControlGroup::open("/sys/fs/cgroup", path).ok_or(NoContainer::Version1)
     }
 
-    pub fn open(path: &str) -> Option<ControlGroup> {
-        let folder = open_folder(rustix::fs::CWD, path).ok()?;
+    pub fn open(root: &str, name: &str) -> Option<ControlGroup> {
+        let folder = open_folder(rustix::fs::CWD, &format!("{root}{name}")).ok()?;
         let flags = OFlags::RDONLY | OFlags::CLOEXEC;
         let events = rustix::fs::openat(&folder, "memory.events", flags, Mode::empty());
         let events = events.map(File::from);
-        let group = ControlGroup { folder, events };
+        let group = ControlGroup {
+            name: name.into(),
+            folder,
+            events,
+        };
         group.pids().ok()?;
         Some(group)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Those in groups below it are not in this list.
@@ -882,6 +895,53 @@ pub fn own_peak_memory() -> Reading<u64> {
     let status = std::fs::read("/proc/self/status");
     let status = status.map_err(errno);
     size(&status, "VmHWM:")
+}
+
+/// Those that have ended and been collected.
+pub fn own_children_cpu_ticks() -> u64 {
+    let stat = std::fs::read("/proc/self/stat").ok();
+    let stat = stat.as_deref().and_then(parse_stat);
+    stat.map_or(0, |stat| stat.children_cpu_ticks)
+}
+
+/// CPU ticks and the highest memory use of a child of this process.
+pub fn cost_of(pid: u32) -> Option<(u64, u64)> {
+    let stat = parse_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)?;
+    let status = std::fs::read(format!("/proc/{pid}/status")).map_err(errno);
+    let peak = size(&status, "VmHWM:").value().copied();
+    let ticks = stat.cpu_ticks.saturating_add(stat.children_cpu_ticks);
+    Some((ticks, peak.unwrap_or(0)))
+}
+
+/// Whether all program code of a process comes from files that this process
+/// finds under the same path. Only root can tell. Not so in most containers, or
+/// after an update.
+pub fn runs_files_of_this_system(pid: u32) -> bool {
+    let maps = std::fs::read(format!("/proc/{pid}/maps")).unwrap_or_default();
+    maps.split(|byte| *byte == b'\n').all(|line| {
+        let Some((range, path)) = program_file(line) else {
+            return true;
+        };
+        let used = std::fs::metadata(format!("/proc/{pid}/map_files/{range}"));
+        let found = std::fs::metadata(path);
+        match (used, found) {
+            (Ok(used), Ok(found)) => (used.dev(), used.ino()) == (found.dev(), found.ino()),
+            (Err(error), _) if error.kind() == ErrorKind::NotFound => true,
+            _ => false,
+        }
+    })
+}
+
+/// The address range, as in `map_files`, and the path.
+fn program_file(line: &[u8]) -> Option<(String, &Path)> {
+    let path = line.iter().position(|byte| *byte == b'/')?;
+    let (fields, path) = line.split_at(path);
+    let mut fields = std::str::from_utf8(fields).ok()?.split_whitespace();
+    let (start, end) = fields.next()?.split_once('-')?;
+    let is_code = fields.next()?.contains('x');
+    let start = start.trim_start_matches('0');
+    let range = format!("{start}-{}", end.trim_start_matches('0'));
+    is_code.then(|| (range, Path::new(OsStr::from_bytes(path))))
 }
 
 /// Every recorded process needs two, and the usual limit is 1,024.
@@ -1394,7 +1454,7 @@ pub mod tests {
         ] {
             fake.write(file, content);
         }
-        let group = ControlGroup::open(fake.path.to_str().unwrap()).unwrap();
+        let group = ControlGroup::open("", fake.path.to_str().unwrap()).unwrap();
         assert_eq!(group.pids(), Ok(vec![42, 0, 43]));
         let figures = |group: &ControlGroup| group.figures(100).map(|(_, reading)| reading);
         let unsupported = || Reading::missing(Reason::Unsupported);
@@ -1416,7 +1476,7 @@ pub mod tests {
         fake.write("memory.events", "oom_kill 3\n");
         assert_eq!(group.oom_kills(), Reading::Value(3));
         fs::remove_file(fake.path.join("memory.events")).unwrap();
-        let group = ControlGroup::open(fake.path.to_str().unwrap()).unwrap();
+        let group = ControlGroup::open("", fake.path.to_str().unwrap()).unwrap();
         let figures = figures(&group);
         assert_eq!(figures[1..], [Reading::Value(200), Reading::Value(4096)]);
         let limits = Limits {
@@ -1554,6 +1614,23 @@ pub mod tests {
     #[test]
     fn init_requires_root() {
         assert_eq!(Target::open(1).unwrap_err(), OpenError::Refused);
+    }
+
+    #[test]
+    fn program_files_are_found_among_the_maps() {
+        let file = |line: &'static str| program_file(line.as_bytes());
+        let code = file("00401000-7f0000402000 r-xp 00001000 fd:00 77    /opt/my app (deleted)");
+        let (range, path) = code.unwrap();
+        assert_eq!(range, "401000-7f0000402000");
+        assert_eq!(path, Path::new("/opt/my app (deleted)"));
+        for other in [
+            "7f01000-7f02000 r--p 00001000 fd:00 77    /usr/lib/libc.so.6",
+            "7f01000-7f02000 r-xp 00000000 00:00 0     [vdso]",
+            "7f01000-7f02000 rwxp 00000000 00:00 0 ",
+            "",
+        ] {
+            assert_eq!(file(other), None, "{other}");
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::docker;
 use crate::linux::Exit;
+use crate::profile::Profile;
 use crate::timeline::{
     Event, Exe, LISTED, Limits, Loss, METRICS, Metric, Peak, Point, Reading, Reason, Recorder,
     SLOTS, Slot, Stat, Values,
@@ -119,6 +120,9 @@ pub struct Analyzer {
     /// As of its last answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_reader: Option<Use>,
+    /// perf, without what it did after the last sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiler: Option<Use>,
     /// Always false: a file cannot contain the cost of writing itself.
     pub final_save_included: bool,
 }
@@ -460,6 +464,9 @@ pub struct Report {
     /// Absent in reports from before this was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<Gpu>,
+    /// Only with `--profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
     pub host: Host,
     pub slot_fields: Vec<Name>,
     pub timeline: Vec<TimelineSlot>,
@@ -474,6 +481,7 @@ pub struct Facts {
     pub system: System,
     pub container: Option<docker::Container>,
     pub gpu: Gpu,
+    pub profile: Option<Profile>,
 }
 
 pub struct End {
@@ -623,6 +631,7 @@ impl Report {
             processes: Some(processes(recorder, facts.target.pid)),
             container: facts.container.clone().map(|is| container(is, recorder)),
             gpu: Some(facts.gpu.clone()),
+            profile: facts.profile.clone(),
             host: Host {
                 totals: named(true).collect(),
                 timeline: slots(true),
@@ -971,7 +980,12 @@ const NAME_COLUMN: usize = 22;
 const MOST_LISTED: usize = 5;
 const LIST: &str = "Mean per process";
 const LIST_HEADS: [&str; LISTED.len()] = ["CPU", "Memory", "GPU", "GPU memory"];
+const FUNCTIONS: &str = "CPU time per function";
+const FUNCTION_HEADS: [&str; 2] = ["own", "total"];
+const FUNCTION_COLUMN: usize = NAME_COLUMN + 2 * COLUMN;
+const MOST_FUNCTIONS: usize = 10;
 type Shares = [String; LISTED.len()];
+type FunctionListing = (Vec<(String, [String; 2])>, Option<String>);
 type Listing<'a> = (Vec<(&'a Process, Shares)>, Option<Shares>);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1221,6 +1235,28 @@ fn table(heads: &[&str], rows: &[Row], width: usize) -> Vec<Line> {
     lines
 }
 
+/// A name with figures. The heads have the same columns.
+fn listed<const N: usize>(
+    style: Style,
+    name: String,
+    room: usize,
+    figures: [String; N],
+    width: usize,
+) -> Line {
+    if 2 + room + N * COLUMN > width {
+        let figures = figures.join(" ");
+        let name = fit(&name, width.saturating_sub(columns(&figures) + 1));
+        return Line::new(style, format!("{name} {figures}"));
+    }
+    let mut line = Line::new(Style::Dim, format!("  {name}"));
+    let gap = room.saturating_sub(columns(&name));
+    line.add(Style::Plain, " ".repeat(gap));
+    for figure in figures {
+        line.add(style, format!("{figure:>COLUMN$}"));
+    }
+    line
+}
+
 fn soft_limit(limit: Option<f64>) -> String {
     format!("soft limit {}", limit.map_or("n/a".into(), count))
 }
@@ -1418,6 +1454,7 @@ impl Report {
         lines.push(Line::default());
         lines.extend(table(&["mean", "max", "last"], &self.rows(), width));
         lines.extend(self.process_list(width));
+        lines.extend(self.function_list(width));
         let notes = self.notes(view);
         if !notes.is_empty() {
             lines.push(Line::default());
@@ -1468,23 +1505,7 @@ impl Report {
         let Some((shown, others)) = self.shares(MOST_LISTED) else {
             return Vec::new();
         };
-        let is_wide = 2 + NAME_COLUMN + LISTED.len() * COLUMN <= width;
-        let line = |style: Style, name: String, figures: Shares| {
-            if !is_wide {
-                let figures = figures.join(" ");
-                let name = fit(&name, width.saturating_sub(columns(&figures) + 1));
-                return Line::new(style, format!("{name} {figures}"));
-            }
-            let mut line = Line::new(Style::Dim, format!("  {name}"));
-            line.add(
-                Style::Plain,
-                " ".repeat(NAME_COLUMN.saturating_sub(columns(&name))),
-            );
-            for figure in figures {
-                line.add(style, format!("{figure:>COLUMN$}"));
-            }
-            line
-        };
+        let line = |style, name, figures| listed(style, name, NAME_COLUMN, figures, width);
         let mut lines = vec![
             Line::default(),
             line(Style::Dim, LIST.into(), LIST_HEADS.map(String::from)),
@@ -1498,6 +1519,75 @@ impl Report {
         if let Some(others) = others {
             lines.push(line(Style::Plain, "Others".into(), others));
         }
+        lines
+    }
+
+    /// The functions with the highest own share, and the rest of it.
+    fn functions(&self, most: usize) -> Option<FunctionListing> {
+        let profile = self.profile.as_ref()?;
+        let share = |count: u64| percent(count as f64 * 100.0 / profile.stacks.max(1) as f64);
+        let counts = profile.counts().into_iter();
+        let mut rest = profile.stacks;
+        let shown = counts.filter(|(_, count)| count.own > 0).take(most);
+        let shown = shown.map(|(function, count)| {
+            rest = rest.saturating_sub(count.own);
+            (function.title(), [share(count.own), share(count.total)])
+        });
+        let shown = shown.collect();
+        Some((shown, (rest > 0).then(|| share(rest))))
+    }
+
+    /// How far the stacks can be trusted.
+    fn basis(&self) -> Option<String> {
+        let profile = self.profile.as_ref()?;
+        let stacks = profile.stacks as f64;
+        let of = |part: u64, all: f64| percent((part as f64 * 100.0 / all.max(1.0)).min(100.0));
+        let per_second = profile.stacks_per_cpu_second;
+        let mut parts = vec![match profile.stacks {
+            1 => format!("1 stack at {per_second} per second"),
+            _ => format!("{} stacks at {per_second} per second", count(stacks)),
+        }];
+        let ticks = self.total(Metric::Cpu).and_then(|cpu| cpu.change);
+        let seconds = ticks.map(|ticks| ticks as f64 / self.system.ticks_per_second.max(1) as f64);
+        if let Some(seconds) = seconds.filter(|seconds| *seconds > 0.0) {
+            let expected = seconds * per_second as f64;
+            parts.push(format!("{} of the CPU time", of(profile.stacks, expected)));
+        }
+        if profile.incomplete > 0 {
+            parts.push(format!("{} incomplete", of(profile.incomplete, stacks)));
+        }
+        if profile.lost > 0 {
+            let all = stacks + profile.lost as f64;
+            parts.push(format!("{} lost", of(profile.lost, all)));
+        }
+        if profile.can_miss_callers {
+            parts.push("callers can be missing".into());
+        }
+        Some(parts.join(" · "))
+    }
+
+    fn function_list(&self, width: usize) -> Vec<Line> {
+        let (Some((shown, others)), Some(basis)) = (self.functions(MOST_FUNCTIONS), self.basis())
+        else {
+            return Vec::new();
+        };
+        let line = |style, name, figures| listed(style, name, FUNCTION_COLUMN, figures, width);
+        let mut lines = vec![
+            Line::default(),
+            line(
+                Style::Dim,
+                FUNCTIONS.into(),
+                FUNCTION_HEADS.map(String::from),
+            ),
+        ];
+        for (name, figures) in shown {
+            let name = fit(&escape(&name), FUNCTION_COLUMN);
+            lines.push(line(Style::Plain, name, figures));
+        }
+        if let Some(others) = others {
+            lines.push(line(Style::Plain, "Others".into(), [others, String::new()]));
+        }
+        lines.push(Line::new(Style::Dim, format!("  {basis}")));
         lines
     }
 
@@ -1532,6 +1622,11 @@ impl Report {
                 Some(Exit::Missing(_)) | None => alert("Exited, cause unknown".into()),
             },
             _ => {}
+        }
+
+        let profile = self.profile.as_ref();
+        if profile.is_some_and(|profile| profile.problem.is_some()) {
+            notes.push((Style::Alert, "Profiling stopped early".into()));
         }
 
         let container = self.container.as_ref();
@@ -1683,6 +1778,7 @@ pub mod tests {
             },
             container: None,
             gpu: Gpu::default(),
+            profile: None,
         }
     }
 
@@ -1700,6 +1796,7 @@ pub mod tests {
             collector: None,
             writer: None,
             gpu_reader: None,
+            profiler: None,
             final_save_included: false,
         }
     }
@@ -1820,6 +1917,50 @@ pub mod tests {
             "/coverage/metrics/write_bytes",
             json!({"state": "unavailable", "missing": {"failed": 2}}),
         );
+    }
+
+    pub fn profiled() -> Report {
+        let mut report = family();
+        let burn: &[&str] = &["burn (/bin/demo)", "main (/bin/demo)", "_start (/bin/demo)"];
+        let copy: &[&str] = &["copy ([kernel.kallsyms])", "main (/bin/demo)"];
+        let text = [vec![burn; 9], vec![copy; 1]].concat();
+        let mut profile = crate::profile::tests::profile(&crate::profile::tests::stacks(&text));
+        profile.stacks_per_cpu_second = 99;
+        report.profile = Some(profile);
+        report
+    }
+
+    #[test]
+    fn functions_are_listed_by_their_own_time() {
+        let mut report = profiled();
+        let text = summary(&report);
+        let list = "
+  CPU time per function                               own      total
+  burn (demo)                                         90%        90%
+  copy [kernel]                                       10%        10%
+  10 stacks at 99 per second";
+        assert!(text.contains(list), "{text}");
+        assert!(text.contains(" · 10% incomplete\n"), "{text}");
+        assert!(!text.contains("callers can be missing") && !text.contains("Profiling"));
+
+        let profile = report.profile.as_mut().unwrap();
+        (profile.lost, profile.others) = (10, 1);
+        profile.can_miss_callers = true;
+        profile.problem = Some("perf ended early".into());
+        let text = summary(&report);
+        assert!(
+            text.contains(" · 50% lost · callers can be missing\n"),
+            "{text}"
+        );
+        assert!(text.contains("\n  Profiling stopped early\n"), "{text}");
+        let json = report.to_json();
+        assert_eq!(Report::parse(json.as_bytes()).unwrap().to_json(), json);
+        for width in [40, 66, 67, 200] {
+            let list = report.function_list(width);
+            for line in &list[..list.len() - 1] {
+                assert!(line.width() <= width, "{width}: {}", line.text(false));
+            }
+        }
     }
 
     #[test]

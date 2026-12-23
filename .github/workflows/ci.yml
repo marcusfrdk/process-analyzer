@@ -26,9 +26,15 @@ jobs:
       - run: cargo test --locked --workspace --no-fail-fast
       - name: Test with containers
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast --test docker -- --include-ignored
-      - run: sudo apt-get update && sudo apt-get install --yes strace
+        run: cargo test --locked --no-fail-fast --test docker -- --include-ignored --skip real_perf
+      - name: Install strace and perf
         if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes strace linux-tools-azure
+          # The package can be for a newer kernel than the running one.
+          perf version || sudo ln -s "$(ls -d /usr/lib/linux-tools/*/perf | tail -1)" /usr/local/bin/perf
+          perf version
       - name: Test with sudo
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-fail-fast --test commands --test docker --test elevated -- --include-ignored
@@ -38,6 +44,6 @@ jobs:
         run: |
           cargo build --release --locked
           sudo install target/release/pa /usr/local/bin/
-          sudo pa 1 --duration 2s
+          sudo pa 1 --duration 2s --profile
           pa report last
           sudo rm /usr/local/bin/pa

@@ -17,6 +17,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use crate::docker::{self, Container};
 use crate::gpu::{self, Device, Figures};
 use crate::linux::{self, ControlGroup, Exit, Gone, Liveness, NoContainer, NoExit, OpenError};
+use crate::profile::{self, Profiler, Profiling};
 use crate::report::{
     self, Analyzer, End, Facts, Figure, Gpu, Line, Report, Settings, Stop, StopReason, Target, Use,
     Utc,
@@ -52,6 +53,7 @@ pub struct Options {
     pub label: Option<String>,
     pub output: Option<PathBuf>,
     pub quiet: bool,
+    pub profile: bool,
     pub account: Option<u32>,
 }
 
@@ -329,6 +331,7 @@ pub struct Taken {
     /// Present if the sample looked at each descriptor.
     pub graphics: Option<Reading<Device>>,
     pub collector: Option<Use>,
+    pub profiling: Option<Profiling>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -341,6 +344,7 @@ pub struct Closing {
     /// In a container, the counts after the last sample.
     pub oom_kills: Vec<Reading<u64>>,
     pub collector: Option<Use>,
+    pub profiling: Option<Profiling>,
 }
 
 fn because(reason: StopReason) -> Stop {
@@ -380,6 +384,7 @@ struct Session<'a> {
     tree: Tree,
     signals: &'a Signals,
     output: Output,
+    profiler: Option<Profiler>,
     duration_ms: u64,
     ticks_per_second: u64,
     schedule: Schedule,
@@ -426,12 +431,17 @@ pub fn run(options: Options, user: Option<User>) -> u8 {
         system,
     };
     let (interval_ms, duration_ms) = (options.interval_ms, options.duration_ms);
+    let pipe = options.profile.then(std::io::pipe).transpose();
+    let (stacks, into_stacks) = match pipe {
+        Ok(pipe) => pipe.map(|(from, into)| (from.into(), into.into())).unzip(),
+        Err(error) => return fail(FAILED, format!("cannot create a pipe: {error}")),
+    };
     let output = match user {
-        None => match Writer::new(options, start, None) {
+        None => match Writer::new(options, start, None, stacks) {
             Ok(writer) => Output::Here(Box::new(writer)),
             Err(line) => return fail(FAILED, line),
         },
-        Some(user) => match Connection::open(&user, start, &signals) {
+        Some(user) => match Connection::open(&user, start, stacks, &signals) {
             Ok(connection) => Output::There(connection),
             Err(status) => return status,
         },
@@ -440,6 +450,7 @@ pub fn run(options: Options, user: Option<User>) -> u8 {
     hold("PROCESS_ANALYZER_HOLD_FIRST_SAMPLE");
     let tree = Tree::new(target, group);
     let mut session = Session::new(name, tree, &signals, output, interval_ms, duration_ms);
+    session.profiler = into_stacks.map(Profiler::new);
     let ending = match session.begin() {
         Ok(()) => session.record(),
         Err(ending) => ending,
@@ -487,6 +498,7 @@ impl Session<'_> {
             tree,
             signals,
             output,
+            profiler: None,
             duration_ms: duration_ms.unwrap_or(u64::MAX),
             ticks_per_second: rustix::param::clock_ticks_per_second(),
             schedule: Schedule::new(interval_ms),
@@ -630,16 +642,21 @@ impl Session<'_> {
             group: found.group,
             graphics: found.look.map(|look| look.graphics),
             collector: None,
+            profiling: self.profiler.as_mut().map(Profiler::state),
         };
         match &mut self.output {
             Output::Here(writer) => writer
                 .take(taken)
-                .map_err(|line| Ending::NotBegun(FAILED, line)),
+                .map_err(|line| Ending::NotBegun(FAILED, line))?,
             Output::There(connection) => {
                 taken.collector = Some(own_use(0));
-                connection.take(taken).map_err(Ending::Broken)
+                connection.take(taken).map_err(Ending::Broken)?;
             }
         }
+        if let Some(profiler) = &mut self.profiler {
+            profiler.tend(&self.tree);
+        }
+        Ok(())
     }
 
     fn finish(mut self, ending: Ending) -> u8 {
@@ -666,7 +683,10 @@ impl Session<'_> {
         };
         let at_ms = at.ms_since(&self.start);
         self.schedule.finish(at_ms.min(self.duration_ms));
-        if stop.reason == StopReason::TargetExited {
+        let has_exited = stop.reason == StopReason::TargetExited;
+        let profiler = self.profiler.take();
+        let profiling = profiler.map(|profiler| profiler.stop(has_exited, self.signals));
+        if has_exited {
             stop.exit = Some(wait_for_exit_cause(self.tree.chosen(), self.signals));
         }
         let mut closing = Closing {
@@ -677,6 +697,7 @@ impl Session<'_> {
             dropped: 0,
             oom_kills,
             collector: None,
+            profiling,
         };
         match self.output {
             Output::Here(writer) => writer.finish(Some(closing)),
@@ -708,6 +729,8 @@ pub struct Writer {
     own_start_ticks: u64,
     collector: Option<Use>,
     gpu_reader: Option<gpu::Reader>,
+    profile: Option<profile::Reader>,
+    profiler: Option<Use>,
     connection: Option<OwnedFd>,
 }
 
@@ -716,6 +739,7 @@ impl Writer {
         options: Options,
         start: Start,
         connection: Option<OwnedFd>,
+        stacks: Option<OwnedFd>,
     ) -> Result<Writer, String> {
         let store = match &options.output {
             Some(path) => Store::at(path)?,
@@ -748,6 +772,7 @@ impl Writer {
                 },
                 container: start.container,
                 gpu: Gpu::default(),
+                profile: None,
             },
             store,
             panel: Panel::new(options.quiet),
@@ -757,6 +782,8 @@ impl Writer {
             own_start_ticks: linux::own_start_ticks()?,
             collector: None,
             gpu_reader: None,
+            profile: options.profile.then(|| profile::Reader::new(stacks)),
+            profiler: None,
             connection,
         })
     }
@@ -835,6 +862,7 @@ impl Writer {
             .sample(sample)
             .map_err(|_| "A sample belongs to another process.".to_string())?;
         self.collector = taken.collector;
+        self.note_profiling(taken.profiling);
         if !is_due {
             return Ok(());
         }
@@ -847,6 +875,42 @@ impl Writer {
             self.warn_about_checkpoint(&failure);
         }
         Ok(())
+    }
+
+    fn note_profiling(&mut self, profiling: Option<Profiling>) {
+        let (Some(profiling), Some(reader)) = (profiling, &mut self.profile) else {
+            return;
+        };
+        self.profiler = Some(profiling.own);
+        reader.profile.can_miss_callers |= profiling.can_miss_callers;
+        if let Some(problem) = profiling.problem
+            && reader.profile.problem.is_none()
+        {
+            reader.profile.problem = Some(problem.clone());
+            self.say(&format!("profiling stopped. {problem}"));
+        }
+    }
+
+    /// Reads stacks in the meantime. Returns whether there is a message.
+    pub fn wait_for_message(&mut self, socket: &OwnedFd, wait: Option<Duration>) -> bool {
+        let deadline = wait.map(|wait| Instant::now() + wait);
+        loop {
+            let left = deadline.map(|time| time.saturating_duration_since(Instant::now()));
+            let stacks = self
+                .profile
+                .as_mut()
+                .filter(|reader| reader.source().is_some());
+            let Some(stacks) = stacks else {
+                return !split::events(socket, PollFlags::IN, left).is_empty();
+            };
+            let [message, more] = split::events_of([Some(socket), stacks.source()], left);
+            if more {
+                stacks.read();
+            }
+            if message || left.is_some_and(|left| left.is_zero()) {
+                return message;
+            }
+        }
     }
 
     /// Returns how long the panel stays right.
@@ -877,7 +941,8 @@ impl Writer {
         let collector = self.collector.clone();
         let gpu_reader = self.gpu_reader.as_ref();
         let gpu_reader = gpu_reader.and_then(|reader| reader.own.clone());
-        let others = [&collector, &gpu_reader].into_iter().flatten();
+        let profiler = self.profiler.clone();
+        let others = [&collector, &gpu_reader, &profiler].into_iter().flatten();
         let is_alone = others.clone().next().is_none();
         let analyzer = Analyzer {
             pid: std::process::id(),
@@ -889,8 +954,11 @@ impl Writer {
             writer: (!is_alone).then_some(writer),
             collector,
             gpu_reader,
+            profiler,
             final_save_included: false,
         };
+        let profile = self.profile.as_ref();
+        self.facts.profile = profile.map(|reader| reader.profile.clone());
         let mut built = None;
         let result = self.store.save(|id| {
             let report = Report::build(
@@ -953,6 +1021,9 @@ impl Writer {
         if let Some(reader) = &mut self.gpu_reader {
             reader.stop();
         }
+        if let Some(reader) = &mut self.profile {
+            reader.read_to_end();
+        }
         self.recorder
             .close(closing.as_ref().map(|closing| closing.taken));
         let end = match closing {
@@ -963,6 +1034,7 @@ impl Writer {
                     self.recorder.count_kills(count);
                 }
                 self.collector = closing.collector;
+                self.note_profiling(closing.profiling);
                 End {
                     at_ms,
                     utc_ms: closing.at.utc_ms,
@@ -1120,6 +1192,7 @@ pub mod tests {
             label: None,
             output: Some(output),
             quiet: true,
+            profile: false,
             account: None,
         }
     }
@@ -1139,7 +1212,7 @@ pub mod tests {
         target: linux::Target,
         name: &str,
     ) -> Result<Session<'static>, (u8, String)> {
-        let writer = Writer::new(options(fake.path.join(name)), start(&target), None);
+        let writer = Writer::new(options(fake.path.join(name)), start(&target), None, None);
         let output = Output::Here(Box::new(writer.unwrap()));
         let signals = Box::leak(Box::new(no_signals()));
         let tree = Tree::new(target, None);

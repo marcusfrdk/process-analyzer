@@ -1,7 +1,14 @@
 use super::*;
+use crate::profile::DEEPEST;
 
 const STYLE: &str = include_str!("page.css");
 const MOST_STEPS: usize = 200;
+/// In percent of all stacks, about a pixel and the gap beside it.
+const NARROWEST_FRAME: f64 = 0.2;
+/// Narrower ones have no room for a name.
+const NARROWEST_NAME: f64 = 3.0;
+const FRAME_HEIGHT: usize = 19;
+const MOST_ON_PAGE: usize = 30;
 
 fn safe(text: &str) -> String {
     let mut safe = String::with_capacity(text.len());
@@ -53,6 +60,53 @@ fn chart(slots: &[Option<f64>], slot_ms: u64, show: fn(f64) -> String) -> String
          <path class=\"area\" d=\"{area}\"/><path class=\"line\" d=\"{line}\"/>{marks}</svg>",
         steps.len()
     )
+}
+
+/// Every function stands below its caller, as wide as its share.
+fn flames(profile: &Profile) -> String {
+    let (totals, called) = (profile.totals(), profile.called_by());
+    let share = |count: u64| count as f64 * 100.0 / profile.stacks.max(1) as f64;
+    let mut frames = String::new();
+    let mut height = 0;
+    let mut open = vec![(None, 0.0, 0)];
+    while let Some((caller, mut left, depth)) = open.pop() {
+        let mut next = called.get(&caller).cloned().unwrap_or_default();
+        next.sort_by_key(|frame| std::cmp::Reverse(totals[*frame]));
+        for frame in next {
+            let width = share(totals[frame]);
+            let function = profile.functions.get(profile.frames[frame].1 as usize);
+            let (Some(function), true) = (function, width >= NARROWEST_FRAME) else {
+                continue;
+            };
+            let class = match function.is_in_kernel() {
+                true => " class=\"kernel\"",
+                false => "",
+            };
+            let name = match width >= NARROWEST_NAME {
+                true => safe(function.name.as_deref().unwrap_or("unknown")),
+                false => String::new(),
+            };
+            frames += &format!(
+                "<div{class} style=\"left:{left:.2}%;width:{width:.2}%;top:{}px\" \
+                 title=\"{}  {}\">{name}</div>\n",
+                depth * FRAME_HEIGHT,
+                safe(&function.title()),
+                percent(width)
+            );
+            height = height.max(depth + 1);
+            if depth + 1 < DEEPEST {
+                open.push((Some(frame), left, depth + 1));
+            }
+            left += width;
+        }
+    }
+    match height {
+        0 => String::new(),
+        _ => format!(
+            "<small>Callers on top · kernel in gray</small>\n<div class=\"flames\" style=\"height:{}px\">\n{frames}</div>\n",
+            height * FRAME_HEIGHT
+        ),
+    }
 }
 
 fn cells(tag: &str, cells: &[impl AsRef<str>]) -> String {
@@ -123,6 +177,22 @@ impl Report {
             list += "</table>\n";
         }
 
+        if let (Some(profile), Some((shown, others)), Some(basis)) =
+            (&self.profile, self.functions(MOST_ON_PAGE), self.basis())
+        {
+            let heads = cells("th", &FUNCTION_HEADS);
+            list += &format!("<h2>{FUNCTIONS}</h2>\n{}", flames(profile));
+            list += &format!("<table class=\"list\">\n<tr><th></th>{heads}</tr>\n");
+            for (name, figures) in shown {
+                let name = cells("td", &[name]);
+                list += &format!("<tr>{name}{}</tr>\n", cells("td", &figures));
+            }
+            if let Some(others) = others {
+                list += &format!("<tr><td>Others</td><td>{others}</td><td></td></tr>\n");
+            }
+            list += &format!("</table>\n<small>{basis}</small>\n");
+        }
+
         let mut notes = String::new();
         for (style, note) in self.notes(view) {
             let class = match style {
@@ -158,6 +228,7 @@ impl Report {
 mod tests {
     use super::super::tests::*;
     use super::*;
+    use crate::profile::{Frame, Function};
     use crate::timeline::Part;
     use crate::timeline::tests::{FAILED, add_container, add_group, part, recorder};
     use serde_json::json;
@@ -234,7 +305,50 @@ mod tests {
         report.settings.label = Some(text.into());
         report.target.name = Reading::Value(text.into());
         report.app_version = text.into();
+        report.profile = profiled().profile;
+        for function in &mut report.profile.as_mut().unwrap().functions {
+            *function = Function {
+                name: Some(text.into()),
+                file: Some(text.into()),
+            };
+        }
         report
+    }
+
+    #[test]
+    fn every_function_stands_below_its_caller() {
+        let page = page(&profiled());
+        let frame = |class, left, width, top, title: &str, name| {
+            format!(
+                "<div{class} style=\"left:{left}%;width:{width}%;top:{top}px\" \
+                 title=\"{title}\">{name}</div>\n"
+            )
+        };
+        let kernel = " class=\"kernel\"";
+        let frames = [
+            frame("", "0.00", "90.00", 0, "_start (demo)  90%", "_start"),
+            frame("", "90.00", "10.00", 0, "main (demo)  10%", "main"),
+            frame(kernel, "90.00", "10.00", 19, "copy [kernel]  10%", "copy"),
+            frame("", "0.00", "90.00", 19, "main (demo)  90%", "main"),
+            frame("", "0.00", "90.00", 38, "burn (demo)  90%", "burn"),
+        ];
+        let flames = format!("style=\"height:57px\">\n{}</div>\n", frames.concat());
+        assert!(page.contains(&flames), "{page}");
+        assert!(page.contains("<td>burn (demo)</td><td>90%</td><td>90%</td>"));
+        assert!(page.contains("<small>10 stacks at 99 per second"));
+    }
+
+    #[test]
+    fn an_opened_profile_can_contain_anything() {
+        let mut report = profiled();
+        let profile = report.profile.as_mut().unwrap();
+        for frame in &mut profile.frames {
+            *frame = Frame(Some(7), 9, u64::MAX);
+        }
+        page(&report);
+        let profile = report.profile.as_mut().unwrap();
+        (profile.stacks, profile.frames) = (0, Vec::new());
+        assert!(!page(&report).contains("class=\"flames\""));
     }
 
     #[test]
@@ -247,8 +361,9 @@ mod tests {
             let count = |page: &str| page.matches(mark).count();
             assert_eq!(count(&page), count(&harmless), "{mark}");
         }
-        // The title, the heading, the target, the child and the version.
-        assert_eq!(page.matches("&lt;/title&gt;").count(), 5);
+        // The title, the heading, the target, the child and the version, three in
+        // each of five frames, and two for each of two functions.
+        assert_eq!(page.matches("&lt;/title&gt;").count(), 5 + 5 * 3 + 2 * 2);
         assert!(page.contains(r"&amp;lt;\u{202e}\u{1b}\n"));
         assert!(!page.contains(|c| c != '\n' && is_deceptive(c)));
     }

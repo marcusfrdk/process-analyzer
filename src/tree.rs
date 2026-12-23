@@ -88,6 +88,12 @@ fn thread_cpu_us() -> u64 {
     read_clock(ClockId::ThreadCPUTime).div_ceil(1000)
 }
 
+/// As the kernel counts the start of a process.
+pub fn now_ticks() -> u64 {
+    let ns = u128::from(read_clock(ClockId::Boottime));
+    (ns * u128::from(rustix::param::clock_ticks_per_second()) / 1_000_000_000) as u64
+}
+
 fn get(seen: &Seen, metric: Metric) -> Reading<u64> {
     seen.readings.values[metric as usize].clone()
 }
@@ -145,6 +151,13 @@ impl Tree {
         &self.members[0].target
     }
 
+    /// The PID and start time of each that is still running.
+    pub fn running(&self) -> impl Iterator<Item = (u32, u64)> {
+        let members = self.members.iter().map(|member| &member.target);
+        let running = members.filter(|target| target.liveness() == Liveness::Alive);
+        running.map(|target| (target.pid, target.start_ticks))
+    }
+
     pub fn container(&self) -> Option<&ControlGroup> {
         self.container.as_ref()
     }
@@ -164,8 +177,7 @@ impl Tree {
         let container = self.container.as_ref();
         let whole = container.map(|group| (group.figures(ticks_per_second), group.limits()));
         let before = std::mem::take(&mut self.outside);
-        let ns = u128::from(read_clock(ClockId::Boottime));
-        let now_ticks = (ns * u128::from(ticks_per_second) / 1_000_000_000) as u64;
+        let now_ticks = now_ticks();
         let is_complete = self.find(t_ms, &before);
         let is_one_gone = before.keys().any(|pid| !self.outside.contains_key(pid));
         let mut now = self.read(look)?;
@@ -1021,7 +1033,7 @@ sys.stdin.read()";
         folder.write("memory.current", "9000\n");
         folder.write("memory.stat", "inactive_file 1000\n");
         for has_lists in [true, false] {
-            let container = ControlGroup::open(folder.path.to_str().unwrap());
+            let container = ControlGroup::open("", folder.path.to_str().unwrap());
             let mut tree = Tree::new(Target::open(chosen.0.id()).unwrap(), container);
             tree.has_lists = has_lists;
             let found = tree.at(0);

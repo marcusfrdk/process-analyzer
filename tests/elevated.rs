@@ -3,10 +3,10 @@
 //!     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo \
 //!       cargo test --test commands --test elevated -- --include-ignored
 //!
-//! Without sudo, all but the `real_sudo` ones also run in a private namespace:
+//! Without sudo, all but the `real_` ones also run in a private namespace:
 //!
 //!     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="unshare --user --map-root-user --map-auto --pid --fork --mount --mount-proc env SUDO_UID=1000 SUDO_GID=1000" \
-//!       cargo test --test commands --test elevated -- --include-ignored --skip real_sudo
+//!       cargo test --test commands --test elevated -- --include-ignored --skip real_
 
 mod common;
 
@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use common::*;
 use rustix::process::{Pid, Signal};
+use serde_json::Value;
 
 const FAST: [&str; 2] = ["--interval", "100ms"];
 const SHORT: [&str; 4] = ["--interval", "100ms", "--duration", "300ms"];
@@ -574,4 +575,100 @@ fn real_sudo_passes_a_second_ctrl_c_on() {
     drop(held);
     some_samples();
     assert_eq!(home.report(), checkpoint);
+}
+
+/// Without frame pointers, so that finding the callers takes more than those.
+fn hot(home: &Home) -> PathBuf {
+    let program = home.0.join("hot");
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/hot.c");
+    let mut compiler = Command::new("cc");
+    compiler.args([
+        "-O2",
+        "-fomit-frame-pointer",
+        "-Wall",
+        "-Werror",
+        source,
+        "-o",
+    ]);
+    assert!(compiler.arg(&program).status().unwrap().success());
+    program
+}
+
+fn profile(home: &Home, target: &Target) -> Value {
+    let args = ["--profile", "--duration", "5s"];
+    let ended = home.start_unchecked(target.id(), &args, |_| {}).end();
+    let ended = ended.expect(0);
+    assert!(ended.out.contains("\n  burn (hot) "), "{ended:#?}");
+    let profile = home.report()["profile"].clone();
+    assert_eq!(profile["problem"], Value::Null);
+    assert!(profile["stacks"].as_u64().unwrap() >= 50, "{ended:#?}");
+    profile
+}
+
+/// The part of all stacks that a function was in.
+fn share(profile: &Value, name: &str) -> f64 {
+    let functions = profile["functions"].as_array().unwrap();
+    let frames = profile["frames"].as_array().unwrap();
+    let is_in = |frame: &Value| {
+        let mut frame = frame;
+        loop {
+            if functions[frame[1].as_u64().unwrap() as usize]["name"] == name {
+                return true;
+            }
+            match frame[0].as_u64() {
+                Some(caller) => frame = &frames[caller as usize],
+                None => return false,
+            }
+        }
+    };
+    let inside = frames.iter().filter(|frame| is_in(frame));
+    let inside: u64 = inside.map(|frame| frame[2].as_u64().unwrap()).sum();
+    inside as f64 / profile["stacks"].as_f64().unwrap()
+}
+
+#[test]
+#[ignore = "needs root and perf"]
+fn real_perf_finds_the_hot_function() {
+    let home = Home::new("hot");
+    let target = Target::new(&mut Command::new(hot(&home)));
+    let profile = profile(&home, &target);
+    let (hot, warm) = (
+        share(&profile, "hot_function"),
+        share(&profile, "warm_function"),
+    );
+    assert!((0.55..0.92).contains(&hot), "{hot}");
+    assert!((0.08..0.45).contains(&warm), "{warm}");
+    assert!(share(&profile, "main") > 0.9);
+    assert_eq!(profile["can_miss_callers"], false);
+    let incomplete = profile["incomplete"].as_f64().unwrap();
+    assert!(incomplete < 0.1 * profile["stacks"].as_f64().unwrap());
+}
+
+#[test]
+#[ignore = "needs root and perf"]
+fn real_perf_follows_a_later_child() {
+    let home = Home::new("late");
+    let script = "echo ready; sleep 1; exec 3<&0; \"$0\" <&3 & wait";
+    let target = Target::new(Command::new("sh").args(["-c", script]).arg(hot(&home)));
+    let profile = profile(&home, &target);
+    for child in children(target.id()) {
+        let child = Pid::from_raw(child as i32).unwrap();
+        rustix::process::kill_process(child, Signal::KILL).unwrap();
+    }
+    assert!(share(&profile, "hot_function") > 0.5);
+}
+
+#[test]
+#[ignore = "needs root and perf"]
+fn real_perf_finds_programs_with_other_files() {
+    let home = Home::new("other-files");
+    let script = "mount -t tmpfs none /mnt && cp \"$0\" /mnt/hot && exec /mnt/hot";
+    let mut unshare = Command::new("unshare");
+    unshare
+        .args(["--mount", "sh", "-c", script])
+        .arg(hot(&home));
+    let target = Target::new(&mut unshare);
+    let profile = profile(&home, &target);
+    assert!(share(&profile, "burn") > 0.5);
+    assert_eq!(profile["can_miss_callers"], true);
 }
