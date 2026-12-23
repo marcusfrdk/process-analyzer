@@ -175,6 +175,47 @@ fn two_cards_add_up_and_two_lists_do_not() {
 }
 
 #[test]
+fn a_program_and_its_child_add_up() {
+    let home = Home::new("family");
+    let cards = Cards::new(&home);
+    // Only the child opens the card at first.
+    let script = format!(
+        "sleep 60 5<'{0}' & echo $! > '{1}'; echo ready; read x; exec 5<'{0}'; read x",
+        home.0.join("nvidia0").display(),
+        home.0.join("child").display()
+    );
+    let target = Target::shell(&script);
+    let child = children(target.id())[0];
+    let behave = cards.behave("", target.id());
+    let recording = home.start_unchecked(target.id(), &FAST, behave);
+    home.await_report();
+    std::thread::sleep(Duration::from_millis(1600));
+    let ended = recording.stop().expect(0);
+    let child_pid = Pid::from_raw(child as i32).unwrap();
+    rustix::process::kill_process(child_pid, Signal::KILL).unwrap();
+
+    let report = home.report();
+    let used = values(&report, "gpu_percent");
+    assert!(
+        !used.is_empty() && used.iter().all(|used| used % 10 == 7),
+        "{used:?}"
+    );
+    let memory = values(&report, "gpu_memory_bytes");
+    assert!(
+        memory.iter().all(|memory| *memory == 125 * MIB),
+        "{memory:?}"
+    );
+    let listed = report["processes"]["listed"].as_array().unwrap();
+    for (process, pid, memory) in [(0, target.id(), 100 * MIB), (1, child, 25 * MIB)] {
+        assert_eq!(listed[process]["pid"], pid);
+        assert_eq!(listed[process]["gpu_memory_bytes"]["mean"], memory);
+    }
+    assert_eq!(listed[1]["gpu_percent"]["mean"], 7);
+    assert_eq!(report["processes"]["others"]["gpu_percent"], 0);
+    assert!(ended.out.contains(" 7%     25 MiB\n"), "{}", ended.out);
+}
+
+#[test]
 fn readings_are_a_second_apart() {
     let fake = Fake::start("apart", "idle", |_| {});
     let (report, _) = fake.stop_after(2.5);
@@ -458,6 +499,37 @@ fn real_card_memory_follows_an_allocation() {
     let memory = values(&report, "gpu_memory_bytes");
     let grown = memory.last().unwrap() - memory[0];
     assert!((508 * MIB..=516 * MIB).contains(&grown), "{memory:?}");
+}
+
+#[test]
+#[ignore = "needs an NVIDIA card"]
+fn real_card_children_add_up() {
+    let home = Home::new("real-children");
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gpu_load.py");
+    let target = Target::python(&format!(
+        "import subprocess as s, sys
+pair = [s.Popen(['python3', '{program}'], stdin=s.PIPE, stdout=s.PIPE) for _ in range(2)]
+def tell(word):
+    for one in pair:
+        one.stdin.write(word); one.stdin.flush(); one.stdout.readline()
+for one in pair: one.stdout.readline()
+tell(b'open\\n'); tell(b'allocate\\n')
+print('ready', flush=True); sys.stdin.read()"
+    ));
+    let recording = home.start(target.id(), &[]);
+    wait(2.5);
+    recording.stop().expect(0);
+    let report = home.report();
+    let listed = report["processes"]["listed"].as_array().unwrap();
+    let held = |process: &Value| process["gpu_memory_bytes"]["mean"].as_f64().unwrap();
+    let held: Vec<_> = listed.iter().map(held).collect();
+    assert_eq!((held.len(), held[0]), (3, 0.0));
+    assert!(
+        held[1] > 512.0 * MIB as f64 && held[2] == held[1],
+        "{held:?}"
+    );
+    let last = values(&report, "gpu_memory_bytes").pop().unwrap();
+    assert_eq!(last as f64, held[1] + held[2]);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 /* A stand-in for NVIDIA's library, with the layouts of its header nvml.h.
- * FAKE_GPU says how it behaves, and FAKE_PID is the program that it knows. */
+ * FAKE_GPU says how it behaves, FAKE_PID is the program that it knows, and the
+ * file FAKE_CHILD can name a second one. */
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,16 @@ static int question;
 
 static int is(const char *word) { return strstr(getenv("FAKE_GPU"), word) != NULL; }
 static unsigned known(void) { return atoi(getenv("FAKE_PID")); }
+
+static unsigned second(void) {
+    unsigned pid = 0;
+    FILE *file = fopen(getenv("FAKE_CHILD"), "r");
+    if (file) {
+        if (fscanf(file, "%u", &pid) != 1) pid = 0;
+        fclose(file);
+    }
+    return pid;
+}
 
 static int target_is_gone(void) {
     char path[64], state = 'Z';
@@ -75,10 +86,13 @@ int nvmlDeviceGetMemoryInfo(void *device, struct memory *memory) {
 
 static int list(unsigned *count, struct process *found, unsigned long long memory) {
     unsigned room = *count;
-    *count = OTHERS + (memory != 0);
+    *count = OTHERS + 2 * (memory != 0);
     if (room < *count) return TOO_SMALL;
     for (int i = 0; i < OTHERS; i++) found[i] = (struct process){7654321, 77 * MIB, {-1, -1}};
-    if (memory) found[OTHERS] = (struct process){known(), memory, {-1, -1}};
+    if (memory) {
+        found[OTHERS] = (struct process){known(), memory, {-1, -1}};
+        found[OTHERS + 1] = (struct process){second(), memory / 4, {-1, -1}};
+    }
     return OK;
 }
 
@@ -97,9 +111,10 @@ int nvmlDeviceGetProcessUtilization(void *device, struct program *found, unsigne
                                     unsigned long long since) {
     unsigned use = (unsigned long)device == 2 ? 45 : 10 * question;
     if (is("idle")) return NOT_FOUND;
-    *count = 3;
+    *count = 4;
     found[0] = (struct program){7654321, since + 3, 88, {0}};
     found[1] = (struct program){known(), since + 2, use, {0}};
     found[2] = (struct program){known(), since + 1, 99, {0}};
+    found[3] = (struct program){second(), since + 2, 7, {0}};
     return OK;
 }

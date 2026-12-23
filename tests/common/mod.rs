@@ -301,17 +301,10 @@ pub struct Target(pub Child);
 
 impl Target {
     pub fn new(command: &mut Command) -> Target {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut byte = [0];
-        let out = child.stdout.as_mut().unwrap();
-        while byte != *b"\n" {
-            out.read_exact(&mut byte).expect("the target starts");
-        }
-        Target(child)
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut target = Target(command.spawn().unwrap());
+        target.await_line();
+        target
     }
 
     pub fn shell(script: &str) -> Target {
@@ -334,6 +327,14 @@ impl Target {
         self.0.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
     }
 
+    pub fn await_line(&mut self) {
+        let mut byte = [0];
+        let out = self.0.stdout.as_mut().unwrap();
+        while byte != *b"\n" {
+            out.read_exact(&mut byte).expect("the target goes on");
+        }
+    }
+
     pub fn kill(&mut self) {
         self.0.kill().unwrap();
     }
@@ -348,6 +349,20 @@ impl Drop for Target {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// A process, its child that only root can read, and a child of that one.
+pub fn half_readable() -> Target {
+    // The system does the same for programs with special rights.
+    Target::python(
+        "import ctypes, os, subprocess, sys
+if os.fork() == 0:
+    ctypes.CDLL(None).prctl(4, 0)
+    subprocess.Popen(['cat']); print('ready', flush=True)
+    sys.stdin.read()
+    os._exit(0)
+sys.stdin.read()",
+    )
 }
 
 /// A folder with a made-up card and a stand-in for NVIDIA's library.
@@ -376,6 +391,7 @@ impl Cards<'_> {
                 .env("PROCESS_ANALYZER_TEST_GPU", &folder)
                 .env("FAKE_WAITING", folder.join("waiting"))
                 .env("FAKE_PID", target.to_string())
+                .env("FAKE_CHILD", folder.join("child"))
                 .env("FAKE_GPU", how);
         }
     }

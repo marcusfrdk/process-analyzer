@@ -112,6 +112,20 @@ fn the_writer_is_the_user_and_the_collector_is_root() {
 
 #[test]
 #[ignore = "needs root"]
+fn a_child_that_requires_root_is_included() {
+    let home = Home::new("child-of-root");
+    let target = half_readable();
+    let recording = start(&home, &target);
+    some_samples();
+    let ended = recording.stop().expect(0);
+    let report = home.report();
+    assert_eq!(report["totals"]["processes"]["max"]["value"], 3);
+    assert_eq!(report["processes"]["left_out"], 0);
+    assert!(!ended.out.contains("not included"), "{}", ended.out);
+}
+
+#[test]
+#[ignore = "needs root"]
 fn the_gpu_reader_is_the_user() {
     let (uid, _) = ids();
     let home = Home::new("gpu-user");

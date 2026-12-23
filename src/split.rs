@@ -29,6 +29,8 @@ const STEP: Duration = Duration::from_millis(10);
 const COPY: &str = "pa-as-user";
 const READY: &[u8] = b"ready";
 const LARGEST_MESSAGE: usize = 256 * 1024;
+/// A sample of very many processes must still fit into the socket's buffer.
+const MOST_FOR_NAMES: usize = 32 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct User {
@@ -271,8 +273,21 @@ impl Connection {
         }
     }
 
-    pub fn take(&mut self, taken: Taken) -> Result<(), Broken> {
+    pub fn take(&mut self, mut taken: Taken) -> Result<(), Broken> {
         self.has_begun = true;
+        let parts = &mut taken.group.parts;
+        let names = parts.iter().filter_map(|part| part.name.as_ref());
+        // A control character becomes six bytes.
+        let size = names.flat_map(|name| name.bytes()).map(|byte| match byte {
+            0..32 => 6,
+            b'"' | b'\\' => 2,
+            _ => 1,
+        });
+        if size.sum::<usize>() > MOST_FOR_NAMES {
+            for part in parts {
+                part.name = None;
+            }
+        }
         if !self.send(&Message::Sample(Box::new(taken)))? {
             self.dropped += 1;
         }
@@ -494,7 +509,7 @@ mod tests {
     use crate::linux::tests::Fake;
     use crate::record::tests::{no_signals, options, start};
     use crate::report::{Report, StopReason};
-    use crate::timeline::Loss;
+    use crate::timeline::{Group, Loss};
     use std::path::Path;
 
     const STATUS: &str = "Name:\tpa\nUid:\t1000\t1000\t1000\t1000\n\
@@ -562,6 +577,7 @@ mod tests {
 
     /// A first message, three samples and a closing message.
     fn script(fake: &mut Fake, target: &crate::linux::Target) -> Vec<Message> {
+        let part = |cpu_ticks| crate::timeline::tests::part(42, 5000, cpu_ticks, 200 * 1024);
         let mut at: crate::record::Now = serde_json::from_value(serde_json::json!({
             "awake_ns": 70_000_000_000_u64, "boot_ns": 70_000_000_000_u64,
             "utc_ms": 1_798_000_000_000_i64,
@@ -569,15 +585,18 @@ mod tests {
         .unwrap();
         let mut messages = vec![Message::Start(Box::new(start(target)))];
         for number in 1..=3 {
-            let (readings, look) = target.sample(number == 1).unwrap();
+            let seen = target.sample(number == 1).unwrap();
             messages.push(Message::Sample(Box::new(Taken {
                 number,
                 at,
                 skipped: 0,
                 late: number - 1,
-                readings,
-                children: (number == 1).then(|| target.children()),
-                graphics: look.map(|look| look.graphics),
+                readings: seen.readings,
+                group: Group {
+                    parts: vec![part(number)],
+                    ..Group::default()
+                },
+                graphics: seen.look.map(|look| look.graphics),
                 collector: None,
             })));
             at = at.later(100);
@@ -592,7 +611,6 @@ mod tests {
             taken: 3,
             skipped: 1,
             dropped: 0,
-            children: Some(target.children()),
             collector: None,
         })));
         messages
@@ -661,6 +679,53 @@ mod tests {
         let nothing = fake.path.join("nothing");
         assert_eq!(serve(&theirs, options(nothing.clone())), FAILED);
         assert!(!nothing.exists());
+    }
+
+    #[test]
+    fn a_sample_of_very_many_processes_arrives() {
+        let (mut fake, target) = Fake::new("many");
+        for (count, name, arrives) in [
+            (1000, "a usual name 15", true),
+            (
+                crate::tree::MOST as u32,
+                "\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}",
+                false,
+            ),
+        ] {
+            let (socket, theirs) = pair().unwrap();
+            let mut connection = Connection {
+                writer: Command::new("true").spawn().unwrap(),
+                socket,
+                dropped: 0,
+                has_begun: false,
+            };
+            let Some(Message::Sample(mut taken)) = script(&mut fake, &target).into_iter().nth(1)
+            else {
+                panic!("no sample");
+            };
+            let largest = |pid| crate::timeline::Part {
+                pid: 4_194_304 - pid,
+                start_ticks: 9_999_999_999,
+                name: Some(name.into()),
+                cpu_ticks: 9_999_999_999,
+                memory: Some(9_999_999_999_999),
+                gpu: None,
+            };
+            taken.group.parts = (0..count).map(largest).collect();
+            connection.take(*taken).unwrap();
+            assert_eq!(connection.dropped, 0);
+
+            let mut buffer = vec![0; LARGEST_MESSAGE];
+            let (length, _) = recv(&theirs, buffer.as_mut_slice(), RecvFlags::DONTWAIT).unwrap();
+            let received = serde_json::from_slice(&buffer[..length]).unwrap();
+            let Message::Sample(received) = received else {
+                panic!("another message");
+            };
+            assert_eq!(received.group.parts.len(), count as usize);
+            let sent = arrives.then_some(name);
+            assert_eq!(received.group.parts[0].name.as_deref(), sent);
+            connection.writer.wait().unwrap();
+        }
     }
 
     #[test]

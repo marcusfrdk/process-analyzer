@@ -10,6 +10,7 @@ mod report;
 mod split;
 mod store;
 mod timeline;
+mod tree;
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -40,7 +41,7 @@ They are private. Summaries are not sanitized, so read one before you share it."
 #[command(
     name = "process-analyzer",
     version,
-    about = "Records one running process and saves a report.",
+    about = "Records a running process with its child processes and saves a report.",
     help_template = "{about}\n\n{usage-heading} {usage}\n\nOptions:\n{options}{after-help}",
     override_usage = USAGE_LINES,
     after_help = AFTER_HELP,
@@ -204,7 +205,7 @@ fn main() -> ExitCode {
                 Role::Ordinary => record::run(options, None),
                 Role::Root(user) => record::run(options, Some(user)),
                 Role::Copy(_) => split::write(options),
-                Role::GpuReader => gpu::serve(pid),
+                Role::GpuReader => gpu::serve(),
             }
         }
         (None, None) => USAGE,

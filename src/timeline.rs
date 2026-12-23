@@ -6,7 +6,7 @@ pub const SLOTS: usize = 600;
 const RECENT: usize = 600;
 const EVENTS: usize = 1000;
 const PROGRAMS: usize = 32;
-const CHILD_NAMES: usize = 20;
+const PROCESSES: usize = 100;
 const CHECKPOINT_MS: u64 = 30_000;
 /// Smaller differences between the two clocks are reading noise.
 const SHORTEST_SLEEP_MS: u64 = 10;
@@ -65,11 +65,24 @@ impl<T> Reading<T> {
     }
 }
 
+/// One missing reading makes the sum missing.
+pub fn sum(readings: impl IntoIterator<Item = Reading<u64>>) -> Reading<u64> {
+    let mut sum = 0_u64;
+    for reading in readings {
+        match reading {
+            Reading::Value(value) => sum = sum.saturating_add(value),
+            missing => return missing,
+        }
+    }
+    Reading::Value(sum)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
+    Processes,
     Cpu,
     ChildrenCpu,
-    Rss,
+    Memory,
     Swap,
     PeakRss,
     Threads,
@@ -88,10 +101,11 @@ pub enum Metric {
     GpuMemory,
 }
 
-pub const METRICS: [Metric; 19] = [
+pub const METRICS: [Metric; 20] = [
+    Metric::Processes,
     Metric::Cpu,
     Metric::ChildrenCpu,
-    Metric::Rss,
+    Metric::Memory,
     Metric::Swap,
     Metric::PeakRss,
     Metric::Threads,
@@ -118,14 +132,18 @@ pub const KINDS: [Metric; 4] = [
     Metric::OtherDescriptors,
 ];
 
+/// What the report also has for each process.
+pub const LISTED: [Metric; 4] = [Metric::Cpu, Metric::Memory, Metric::Gpu, Metric::GpuMemory];
+
 pub type Values = [Reading<u64>; METRICS.len()];
 
 impl Metric {
     pub fn raw_name(self) -> &'static str {
         match self {
+            Metric::Processes => "processes",
             Metric::Cpu => "cpu_ticks",
             Metric::ChildrenCpu => "collected_children_cpu_ticks",
-            Metric::Rss => "rss_bytes",
+            Metric::Memory => "memory_bytes",
             Metric::Swap => "swap_bytes",
             Metric::PeakRss => "kernel_peak_rss_bytes",
             Metric::Threads => "threads",
@@ -159,8 +177,8 @@ impl Metric {
 
     pub fn source(self) -> &'static str {
         match self {
-            Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => "stat",
-            Metric::Rss | Metric::Swap | Metric::PeakRss => "status",
+            Metric::Processes | Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => "stat",
+            Metric::Memory | Metric::Swap | Metric::PeakRss => "status",
             Metric::Descriptors
             | Metric::Files
             | Metric::Sockets
@@ -192,14 +210,26 @@ impl Metric {
 
     /// Whether samples can come without a reading of it.
     pub fn is_occasional(self) -> bool {
-        KINDS.contains(&self) || matches!(self, Metric::Gpu | Metric::GpuMemory)
+        self.lasts() || matches!(self, Metric::Gpu | Metric::GpuMemory)
+    }
+
+    /// Whether each reading counts until the next one. The more there is to
+    /// read, the rarer the readings. Counted once each, they would make the
+    /// mean of a leak too low.
+    fn lasts(self) -> bool {
+        KINDS.contains(&self) || matches!(self, Metric::Memory | Metric::Swap)
+    }
+
+    /// Whether it adds up work that parents take over from their children.
+    fn is_work(self) -> bool {
+        self.is_counter() && !self.is_host()
     }
 
     pub fn is_basic(self) -> bool {
         matches!(
             self,
             Metric::Cpu
-                | Metric::Rss
+                | Metric::Memory
                 | Metric::Swap
                 | Metric::Threads
                 | Metric::Descriptors
@@ -234,6 +264,38 @@ impl Readings {
     }
 }
 
+/// One process in one sample. The names are short because a sample has to fit
+/// into one message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Part {
+    #[serde(rename = "p")]
+    pub pid: u32,
+    #[serde(rename = "s")]
+    pub start_ticks: u64,
+    #[serde(rename = "n")]
+    pub name: Option<String>,
+    /// Its own work since it belongs to the recording.
+    #[serde(rename = "c")]
+    pub cpu_ticks: u64,
+    #[serde(rename = "m")]
+    pub memory: Option<u64>,
+    #[serde(skip)]
+    pub gpu: Option<[u64; 2]>,
+}
+
+/// What a sample says about the chosen process and its descendants.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Group {
+    pub parts: Vec<Part>,
+    /// How many require root.
+    pub left_out: u64,
+    /// A process is certainly there, but could not be opened.
+    pub is_incomplete: bool,
+    /// Work of a process that was left out has just moved into the counters.
+    pub breaks_rates: bool,
+    pub is_pss: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Sample {
     pub seq: u64,
@@ -244,6 +306,7 @@ pub struct Sample {
     pub skipped: u64,
     pub late: u64,
     pub readings: Readings,
+    pub group: Group,
 }
 
 #[derive(Clone, Debug)]
@@ -287,6 +350,14 @@ impl Stat {
             weight,
             missing: [0; REASONS.len()],
         });
+    }
+
+    /// Counts the last reading once more.
+    fn hold(&mut self) {
+        if let Some(last) = self.last {
+            self.weighted += last.value;
+            self.weight += 1.0;
+        }
     }
 
     fn miss(&mut self, reason: Reason) {
@@ -408,7 +479,7 @@ pub struct Program {
     pub end_ms: u64,
     pub name: Option<String>,
     pub exe: Reading<Exe>,
-    pub rss: Stat,
+    pub memory: Stat,
     pub swap: Stat,
     pub peak: Peak,
 }
@@ -483,29 +554,32 @@ impl EventLog {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Child {
-    pub pid: u32,
-    pub name: String,
+/// What one process contributed to one row, weighted like the row itself, so
+/// that the means of all processes add up to the mean of the row.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Share {
+    weighted: f64,
+    latest: f64,
+    pub max: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Running {
-    pub count: u64,
-    pub names: Vec<Child>,
-}
-
-impl FromIterator<Child> for Running {
-    fn from_iter<I: IntoIterator<Item = Child>>(children: I) -> Self {
-        let mut running = Running::default();
-        for child in children {
-            running.count += 1;
-            if running.names.len() < CHILD_NAMES {
-                running.names.push(child);
-            }
-        }
-        running
+impl Share {
+    fn add(&mut self, value: f64, weight: f64) {
+        self.weighted += value * weight;
+        self.latest = value;
+        self.max = Some(self.max.map_or(value, |max| max.max(value)));
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct Process {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub name: Option<String>,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    cpu_base: Option<u64>,
+    shares: [Share; LISTED.len()],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,19 +590,13 @@ pub enum Loss {
     Count(u64),
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Children {
-    pub count: Stat,
-    pub last_check: Option<(u64, i64)>,
-    pub names: Vec<Child>,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct IdentityLost;
 
 pub struct Recorder {
     start_ticks: u64,
-    ticks_per_second: u64,
+    /// Percent of one CPU, if one tick was used in one second.
+    cpu_unit: f64,
     slot_limit: usize,
     pub width_ms: u64,
     pub slots: Vec<Slot>,
@@ -538,7 +606,9 @@ pub struct Recorder {
     events: EventLog,
     pub programs: VecDeque<Program>,
     pub programs_discarded: u64,
-    pub children: Children,
+    processes: BTreeMap<(u32, u64), Process>,
+    pub left_out: u64,
+    pub pss_from_ms: Option<u64>,
     pub name: Option<String>,
     pub exe: Option<Exe>,
     pub name_stat: Stat,
@@ -560,7 +630,7 @@ impl Recorder {
     pub fn new(start_ticks: u64, interval_ms: u64, ticks_per_second: u64) -> Self {
         Recorder {
             start_ticks,
-            ticks_per_second,
+            cpu_unit: 100.0 / ticks_per_second as f64,
             slot_limit: SLOTS,
             width_ms: interval_ms,
             slots: Vec::new(),
@@ -570,7 +640,9 @@ impl Recorder {
             events: EventLog::default(),
             programs: VecDeque::new(),
             programs_discarded: 0,
-            children: Children::default(),
+            processes: BTreeMap::new(),
+            left_out: 0,
+            pss_from_ms: None,
             name: None,
             exe: None,
             name_stat: Stat::default(),
@@ -628,11 +700,21 @@ impl Recorder {
         let changed = self.follow_program(t_ms, readings.name, readings.exe);
         let slot = self.slot_for(t_ms, utc_ms);
         self.slots[slot].mixed_programs |= changed;
+        let group = sample.group;
+        if group.is_pss {
+            self.pss_from_ms.get_or_insert(t_ms);
+        }
+        self.left_out = self.left_out.max(group.left_out);
+        let before = LISTED.map(|metric| self.track(metric).total.weight);
         for metric in METRICS {
+            if group.breaks_rates && metric.is_work() {
+                self.tracks[metric as usize].rate_base = None;
+            }
             let reading = &readings.values[metric as usize];
             self.add_reading(metric, reading, t_ms, slot);
             self.add_memory(metric, reading, t_ms);
         }
+        self.add_parts(&group.parts, &readings.values, before, t_ms);
 
         if self.recent.len() == RECENT {
             self.recent.pop_front();
@@ -660,18 +742,113 @@ impl Recorder {
         };
     }
 
-    pub fn children(&mut self, t_ms: u64, utc_ms: i64, found: Reading<Running>) {
-        self.children.last_check = Some((t_ms, utc_ms));
-        match found {
-            Reading::Value(found) => {
-                self.children.count.add(found.count as f64, t_ms, 1.0);
-                self.children.names = found.names;
-            }
-            Reading::Missing { missing } => {
-                self.children.count.miss(missing);
-                self.children.names.clear();
+    fn add_parts(&mut self, parts: &[Part], totals: &Values, before: [f64; 4], t_ms: u64) {
+        for part in parts {
+            let key = (part.pid, part.start_ticks);
+            let process = self.processes.entry(key).or_insert_with(|| Process {
+                pid: part.pid,
+                start_ticks: part.start_ticks,
+                name: None,
+                first_ms: t_ms,
+                last_ms: t_ms,
+                cpu_base: Some(0),
+                shares: Default::default(),
+            });
+            process.last_ms = t_ms;
+            if part.name.is_some() {
+                process.name.clone_from(&part.name);
             }
         }
+        for (i, metric) in LISTED.into_iter().enumerate() {
+            let weight = self.track(metric).total.weight - before[i];
+            let total = &totals[metric as usize];
+            for process in self.processes.values_mut() {
+                match total.reason() {
+                    Some(Reason::NotDue) => {
+                        process.shares[i].weighted += process.shares[i].latest * weight;
+                    }
+                    Some(_) if metric == Metric::Cpu => process.cpu_base = None,
+                    Some(_) => {}
+                    None => process.shares[i].latest = 0.0,
+                }
+            }
+            if total.value().is_none() {
+                continue;
+            }
+            for part in parts {
+                let Some(process) = self.processes.get_mut(&(part.pid, part.start_ticks)) else {
+                    continue;
+                };
+                let value = match metric {
+                    Metric::Cpu => {
+                        let base = process.cpu_base.replace(part.cpu_ticks);
+                        let ticks = base.map(|base| part.cpu_ticks.saturating_sub(base) as f64);
+                        ticks.map(|ticks| ticks * self.cpu_unit * 1000.0 / weight)
+                    }
+                    Metric::Memory => part.memory.map(|bytes| bytes as f64),
+                    Metric::Gpu => part.gpu.map(|gpu| gpu[0] as f64),
+                    _ => part.gpu.map(|gpu| gpu[1] as f64),
+                };
+                if let Some(value) = value.filter(|_| weight > 0.0) {
+                    process.shares[i].add(value, weight);
+                }
+            }
+        }
+        self.forget_processes(parts.len(), t_ms);
+    }
+
+    /// Those that have ended would otherwise pile up. Whatever is forgotten
+    /// still counts among the others.
+    fn forget_processes(&mut self, running: usize, now_ms: u64) {
+        if self.processes.len() <= running + 2 * PROCESSES {
+            return;
+        }
+        let ended = self.processes.values().filter(|p| p.last_ms < now_ms);
+        let mut ended: Vec<_> = ended
+            .map(|process| (self.rank(process), (process.pid, process.start_ticks)))
+            .collect();
+        ended.sort_by(|one, other| other.0.total_cmp(&one.0));
+        for (_, key) in ended.drain(PROCESSES.min(ended.len())..) {
+            self.processes.remove(&key);
+        }
+    }
+
+    /// The largest share that a process has of any row.
+    fn rank(&self, process: &Process) -> f64 {
+        let shares = LISTED.into_iter().zip(process.shares);
+        let shares = shares.map(|(metric, share)| {
+            let whole = self.track(metric).total.weighted;
+            if whole > 0.0 {
+                share.weighted / whole
+            } else {
+                0.0
+            }
+        });
+        shares.fold(0.0, f64::max)
+    }
+
+    /// The chosen process, then the others, those with the largest share first.
+    pub fn processes(&self, chosen: u32) -> Vec<&Process> {
+        let is_chosen = |p: &Process| (p.pid, p.start_ticks) == (chosen, self.start_ticks);
+        let mut processes: Vec<_> = self.processes.values().collect();
+        let rank = |p: &Process| (is_chosen(p), self.rank(p));
+        processes.sort_by(|one, other| {
+            let (one, other) = (rank(one), rank(other));
+            other.0.cmp(&one.0).then(other.1.total_cmp(&one.1))
+        });
+        processes.truncate(PROCESSES);
+        processes
+    }
+
+    /// In the order of `LISTED`, the mean over the whole recording and the
+    /// highest value.
+    pub fn shares(&self, process: &Process) -> [(Option<f64>, Option<f64>); LISTED.len()] {
+        std::array::from_fn(|i| {
+            let whole = self.track(LISTED[i]).total.weight;
+            let share = process.shares[i];
+            let mean = (whole > 0.0).then(|| share.weighted / whole);
+            (mean, share.max.or(mean))
+        })
     }
 
     pub fn events(&self, now_ms: u64) -> EventLog {
@@ -737,7 +914,7 @@ impl Recorder {
                 end_ms: t_ms,
                 name: None,
                 exe: exe.clone(),
-                rss: Stat::default(),
+                memory: Stat::default(),
                 swap: Stat::default(),
                 peak: Peak::from(t_ms),
             });
@@ -792,14 +969,8 @@ impl Recorder {
     fn add_reading(&mut self, metric: Metric, reading: &Reading<u64>, t_ms: u64, slot: usize) {
         let track = &mut self.tracks[metric as usize];
         if reading.reason() == Some(Reason::NotDue) {
-            // The more is open, the rarer the looks. Counted once each, they
-            // would make the mean of a leak too low.
-            if KINDS.contains(&metric)
-                && track.open_gap.is_none()
-                && let Some(last) = track.total.last
-            {
-                track.total.weighted += last.value;
-                track.total.weight += 1.0;
+            if metric.lasts() && track.open_gap.is_none() {
+                track.total.hold();
             }
             return;
         }
@@ -843,7 +1014,7 @@ impl Recorder {
             {
                 let covered = (t_ms - base_ms) as f64;
                 let units = match metric {
-                    Metric::Cpu | Metric::ChildrenCpu => 100.0 / self.ticks_per_second as f64,
+                    Metric::Cpu | Metric::ChildrenCpu => self.cpu_unit,
                     _ => 1.0,
                 };
                 let rate = (value - base) as f64 * units * 1000.0 / covered;
@@ -863,7 +1034,7 @@ impl Recorder {
             return;
         };
         let stat = match metric {
-            Metric::Rss => &mut program.rss,
+            Metric::Memory => &mut program.memory,
             Metric::Swap => &mut program.swap,
             Metric::PeakRss => {
                 match reading {
@@ -884,6 +1055,13 @@ impl Recorder {
         };
         match reading {
             Reading::Value(value) => stat.add(*value as f64, t_ms, 1.0),
+            Reading::Missing {
+                missing: Reason::NotDue,
+            } => {
+                if self.tracks[metric as usize].open_gap.is_none() {
+                    stat.hold();
+                }
+            }
             Reading::Missing { missing } => stat.miss(*missing),
         }
     }
@@ -918,7 +1096,8 @@ pub mod tests {
 
     pub fn sample(seq: u64, t_ms: u64) -> Sample {
         let mut values = [const { Value(0) }; METRICS.len()];
-        for metric in METRICS.into_iter().filter(|metric| metric.is_occasional()) {
+        values[Metric::Processes as usize] = Value(1);
+        for metric in KINDS.into_iter().chain([Metric::Gpu, Metric::GpuMemory]) {
             values[metric as usize] = Reading::missing(Reason::NotDue);
         }
         Sample {
@@ -934,6 +1113,7 @@ pub mod tests {
                 exe: exe(1),
                 values,
             },
+            group: Group::default(),
         }
     }
 
@@ -981,7 +1161,10 @@ pub mod tests {
         assert_eq!(r.track(Metric::Cpu).change(), Some(150));
         assert_eq!(r.slots[0].stats[Metric::Cpu as usize].n, 0);
         let slot = &r.slots[1];
-        assert_eq!((slot.index, slot.stats[0].weight), (2, 2000.0));
+        assert_eq!(
+            (slot.index, slot.stats[Metric::Cpu as usize].weight),
+            (2, 2000.0)
+        );
     }
 
     #[test]
@@ -1009,16 +1192,16 @@ pub mod tests {
         r.slot_limit = 4;
         let rss = [100, 120, 110, 130, 90].map(|mib| Value(mib * MIB));
         let readings: Vec<_> = (0..).map(|i| i * 1000).zip(rss).collect();
-        add(&mut r, Metric::Rss, &readings[..4]);
+        add(&mut r, Metric::Memory, &readings[..4]);
         assert_eq!((r.width_ms, r.slots.len()), (1000, 4));
 
-        add(&mut r, Metric::Rss, &readings[4..]);
+        add(&mut r, Metric::Memory, &readings[4..]);
         assert_eq!(r.width_ms, 2000);
         let mib = MIB as f64;
         let slots: Vec<_> = r
             .slots
             .iter()
-            .map(|slot| (slot.index, values(&slot.stats[Metric::Rss as usize])))
+            .map(|slot| (slot.index, values(&slot.stats[Metric::Memory as usize])))
             .collect();
         assert_eq!(
             slots,
@@ -1064,17 +1247,17 @@ pub mod tests {
         r.width_ms = 10_000;
         add(
             &mut r,
-            Metric::Rss,
+            Metric::Memory,
             &[(0, Value(100)), (1000, FAILED), (2000, Value(120))],
         );
         for stat in [
-            &r.track(Metric::Rss).total,
-            &r.slots[0].stats[Metric::Rss as usize],
+            &r.track(Metric::Memory).total,
+            &r.slots[0].stats[Metric::Memory as usize],
         ] {
             assert_eq!(values(stat), (2, 100.0, 0, 120.0, 2000, 110.0, 0, 2000));
             assert_eq!(stat.missing(), BTreeMap::from([(Reason::Failed, 1)]));
         }
-        assert_eq!(r.recent[1].values[Metric::Rss as usize], FAILED);
+        assert_eq!(r.recent[1].values[Metric::Memory as usize], FAILED);
     }
 
     #[test]
@@ -1118,13 +1301,13 @@ pub mod tests {
 
     #[test]
     fn f5_another_process_adds_nothing() {
-        let mut r = record(Metric::Rss, &[(0, Value(1)), (1000, Value(1))]);
+        let mut r = record(Metric::Memory, &[(0, Value(1)), (1000, Value(1))]);
         let mut other = sample(3, 2000);
         other.readings.start_ticks = Value(8);
-        other.readings.values[Metric::Rss as usize] = Value(999);
+        other.readings.values[Metric::Memory as usize] = Value(999);
         assert_eq!(r.sample(other), Err(IdentityLost));
         assert_eq!((r.taken, r.recent.len(), r.last_ms), (2, 2, 1000));
-        assert_eq!(r.track(Metric::Rss).total.max.unwrap().value, 1.0);
+        assert_eq!(r.track(Metric::Memory).total.max.unwrap().value, 1.0);
     }
 
     #[test]
@@ -1157,7 +1340,7 @@ pub mod tests {
         assert!(
             r.slots
                 .iter()
-                .all(|slot| slot.stats[Metric::Rss as usize].n == 64)
+                .all(|slot| slot.stats[Metric::Memory as usize].n == 64)
         );
     }
 
@@ -1210,11 +1393,11 @@ pub mod tests {
         let readings: Vec<_> = (0..2003)
             .map(|i| (i * 1000, if i % 2 == 1 { FAILED } else { Value(1) }))
             .collect();
-        let r = record(Metric::Rss, &readings);
+        let r = record(Metric::Memory, &readings);
         let log = r.events(r.last_ms);
         assert_eq!(log.kept.len(), 1000);
         assert_eq!(log.discarded, BTreeMap::from([("gap".into(), 1)]));
-        assert_eq!(r.track(Metric::Rss).gaps(r.last_ms), (1001, 1_001_000));
+        assert_eq!(r.track(Metric::Memory).gaps(r.last_ms), (1001, 1_001_000));
     }
 
     #[test]
@@ -1228,16 +1411,123 @@ pub mod tests {
         assert_eq!((r.programs.len(), r.programs_discarded), (32, 1));
     }
 
-    #[test]
-    fn f10c_only_twenty_children_are_named() {
-        let mut r = recorder();
-        let children = (0..25).map(|pid| Child {
+    pub fn part(pid: u32, start_ticks: u64, cpu_ticks: u64, memory: u64) -> Part {
+        Part {
             pid,
-            name: "worker".into(),
-        });
-        r.children(0, 0, Value(children.collect()));
-        assert_eq!(r.children.names.len(), 20);
-        assert_eq!(r.children.count.last.unwrap().value, 25.0);
+            start_ticks,
+            name: Some(format!("process {pid}")),
+            cpu_ticks,
+            memory: Some(memory),
+            gpu: None,
+        }
+    }
+
+    /// The totals of a sample are at least the sums of its parts.
+    pub fn add_group(r: &mut Recorder, cpu_ticks: u64, more_memory: u64, parts: Vec<Part>) {
+        let mut sample = sample(r.taken + 1, r.taken * 1000);
+        let memory = parts.iter().filter_map(|part| part.memory).sum::<u64>();
+        let mut set = |metric: Metric, value| sample.readings.values[metric as usize] = value;
+        set(Metric::Processes, Value(parts.len() as u64));
+        set(Metric::Cpu, Value(cpu_ticks));
+        set(Metric::Memory, Value(memory + more_memory));
+        sample.group.parts = parts;
+        r.sample(sample).unwrap();
+    }
+
+    fn means(r: &Recorder, process: &Process) -> [Option<f64>; 4] {
+        r.shares(process).map(|(mean, _)| mean)
+    }
+
+    #[test]
+    fn the_shares_add_up_to_the_row() {
+        let mut r = recorder();
+        add_group(&mut r, 500, 0, vec![part(42, 7, 0, 100)]);
+        add_group(
+            &mut r,
+            560,
+            0,
+            vec![part(42, 7, 20, 100), part(43, 8, 40, 60)],
+        );
+        // One child has ended, and another one was never seen.
+        add_group(&mut r, 620, 0, vec![part(42, 7, 30, 130)]);
+        let found = r.processes(42);
+        let pids: Vec<_> = found.iter().map(|process| process.pid).collect();
+        assert_eq!(pids, [42, 43]);
+        assert_eq!(means(&r, found[0]), [Some(15.0), Some(110.0), None, None]);
+        assert_eq!(means(&r, found[1]), [Some(20.0), Some(20.0), None, None]);
+        assert_eq!(r.shares(found[1])[0].1, Some(40.0));
+        assert_eq!((found[1].first_ms, found[1].last_ms), (1000, 1000));
+        let whole = |metric| r.track(metric).total.mean();
+        assert_eq!(
+            (whole(Metric::Cpu), whole(Metric::Memory)),
+            (Some(60.0), Some(130.0))
+        );
+    }
+
+    #[test]
+    fn a_share_lasts_as_long_as_its_row() {
+        let mut r = recorder();
+        add_group(&mut r, 0, 0, vec![part(42, 7, 0, 100), part(43, 8, 0, 50)]);
+        for seq in 2..=4 {
+            let mut sample = sample(seq, (seq - 1) * 1000);
+            sample.readings.values[Metric::Memory as usize] = Reading::missing(Reason::NotDue);
+            sample.group.parts = vec![Part {
+                memory: None,
+                ..part(42, 7, 0, 0)
+            }];
+            r.sample(sample).unwrap();
+        }
+        add_group(&mut r, 0, 0, vec![part(42, 7, 0, 200)]);
+        assert_eq!(r.track(Metric::Memory).total.mean(), Some(160.0));
+        let found = r.processes(42);
+        assert_eq!(means(&r, found[0])[1], Some(120.0));
+        assert_eq!(means(&r, found[1])[1], Some(40.0));
+    }
+
+    #[test]
+    fn a_reused_pid_is_another_process() {
+        let mut r = recorder();
+        add_group(&mut r, 0, 0, vec![part(42, 7, 0, 1), part(43, 8, 0, 1)]);
+        add_group(&mut r, 0, 0, vec![part(42, 7, 0, 1), part(43, 9, 0, 1)]);
+        let mut starts: Vec<_> = r.processes(42).iter().map(|p| p.start_ticks).collect();
+        starts.sort_unstable();
+        assert_eq!(starts, [7, 8, 9]);
+    }
+
+    #[test]
+    fn many_processes_that_have_ended_take_no_more_room() {
+        let mut r = recorder();
+        for round in 0..1_000_u32 {
+            let cpu_ticks = u64::from(round) * 1_000;
+            let ended = (0..100).map(|i| part(1000 + i, u64::from(round) + 8, 10, 1));
+            let chosen = part(42, 7, cpu_ticks / 2, 50);
+            add_group(
+                &mut r,
+                cpu_ticks,
+                0,
+                std::iter::once(chosen).chain(ended).collect(),
+            );
+            assert!(r.processes.len() <= 101 + 2 * PROCESSES + 101);
+        }
+        let found = r.processes(42);
+        assert_eq!((found.len(), found[0].pid), (PROCESSES, 42));
+    }
+
+    #[test]
+    fn work_from_outside_makes_no_rate() {
+        let mut r = recorder();
+        for (seq, breaks_rates) in [(1, false), (2, false), (3, true), (4, false)] {
+            let mut sample = sample(seq, (seq - 1) * 1000);
+            for metric in [Metric::Cpu, Metric::WriteBytes, Metric::HostOomKills] {
+                sample.readings.values[metric as usize] = Value(seq * 100);
+            }
+            sample.group.breaks_rates = breaks_rates;
+            r.sample(sample).unwrap();
+        }
+        assert_eq!(r.track(Metric::Cpu).total.n, 2);
+        assert_eq!(r.track(Metric::WriteBytes).total.n, 2);
+        assert_eq!(r.track(Metric::HostOomKills).total.n, 3);
+        assert!(events(&r).is_empty());
     }
 
     #[test]
@@ -1337,7 +1627,7 @@ pub mod tests {
 
     #[test]
     fn replacing_the_file_on_disk_is_not_a_program_change() {
-        let mut r = record(Metric::Rss, &[(0, Value(1))]);
+        let mut r = record(Metric::Memory, &[(0, Value(1))]);
         let mut second = sample(2, 1000);
         second.readings.exe = exe(1).map(|exe| Exe {
             path: exe.path + " (deleted)",
@@ -1353,7 +1643,7 @@ pub mod tests {
         for (seq, inode, rss) in [(1, 1, 300), (2, 1, 312), (3, 2, 2), (4, 2, 4)] {
             let mut sample = sample(seq, (seq - 1) * 1000);
             sample.readings.exe = exe(inode);
-            sample.readings.values[Metric::Rss as usize] = Value(rss);
+            sample.readings.values[Metric::Memory as usize] = Value(rss);
             sample.readings.values[Metric::PeakRss as usize] = Value(rss);
             r.sample(sample).unwrap();
         }
@@ -1366,8 +1656,8 @@ pub mod tests {
                 (
                     p.start_ms,
                     p.end_ms,
-                    p.rss.min.unwrap().value,
-                    p.rss.max.unwrap().value,
+                    p.memory.min.unwrap().value,
+                    p.memory.max.unwrap().value,
                 )
             })
             .collect();
@@ -1381,11 +1671,11 @@ pub mod tests {
         let mut r = recorder();
         for (seq, peak) in [(1, 12), (2, 411)] {
             let mut sample = sample(seq, seq * 1000);
-            sample.readings.values[Metric::Rss as usize] = Value(12);
+            sample.readings.values[Metric::Memory as usize] = Value(12);
             sample.readings.values[Metric::PeakRss as usize] = Value(peak);
             r.sample(sample).unwrap();
         }
-        assert_eq!(r.track(Metric::Rss).total.max.unwrap().value, 12.0);
+        assert_eq!(r.track(Metric::Memory).total.max.unwrap().value, 12.0);
         assert_eq!((r.peak.latest, r.peak.rose()), (Some(411), Some(true)));
         assert!(events(&r).is_empty());
     }
@@ -1408,16 +1698,16 @@ pub mod tests {
     #[test]
     fn a_changed_reason_starts_another_gap() {
         let ended = Reading::missing(Reason::MainThreadExited);
-        let r = record(Metric::Rss, &[(0, FAILED), (1000, ended)]);
+        let r = record(Metric::Memory, &[(0, FAILED), (1000, ended)]);
         let log = r.events(5000);
         assert_eq!(
             log.kept,
             [
-                gap(Metric::Rss, Reason::Failed, 0, 1000),
-                gap(Metric::Rss, Reason::MainThreadExited, 1000, 5000)
+                gap(Metric::Memory, Reason::Failed, 0, 1000),
+                gap(Metric::Memory, Reason::MainThreadExited, 1000, 5000)
             ]
         );
-        assert_eq!(r.track(Metric::Rss).gaps(5000), (2, 5000));
+        assert_eq!(r.track(Metric::Memory).gaps(5000), (2, 5000));
     }
 
     #[test]

@@ -9,11 +9,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::linux::Exit;
 use crate::timeline::{
-    Child, Event, Exe, Loss, METRICS, Metric, Peak, Point, Reading, Reason, Recorder, SLOTS, Slot,
+    Event, Exe, LISTED, Loss, METRICS, Metric, Peak, Point, Reading, Reason, Recorder, SLOTS, Slot,
     Stat, Values,
 };
 
-pub const SCHEMA_VERSION: u64 = 1;
+/// Since version 2, the figures include child processes.
+pub const SCHEMA_VERSION: u64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Utc(pub i64);
@@ -264,18 +265,63 @@ pub struct Program {
     pub end_ms: u64,
     pub name: Option<String>,
     pub exe: Reading<Exe>,
-    pub rss_bytes: Total,
+    #[serde(alias = "rss_bytes")]
+    pub memory_bytes: Total,
     pub swap_bytes: Total,
     pub kernel_peak: KernelPeak,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Children {
-    pub last_check_ms: Option<u64>,
-    pub last_check_utc: Option<Utc>,
-    pub running: Total,
-    pub names: Vec<Child>,
+    /// Only in version 1, which did not include them in any figure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<Total>,
+    /// Of those that the chosen process itself has collected.
     pub collected_cpu: Total,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Share {
+    /// Over the whole recording, and not only while the process ran.
+    pub mean: Option<Figure>,
+    pub max: Option<Figure>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Process {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub name: Option<String>,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub cpu_percent: Share,
+    pub memory_bytes: Share,
+    pub gpu_percent: Share,
+    pub gpu_memory_bytes: Share,
+}
+
+impl Process {
+    fn means(&self) -> [Option<f64>; LISTED.len()] {
+        [
+            self.cpu_percent,
+            self.memory_bytes,
+            self.gpu_percent,
+            self.gpu_memory_bytes,
+        ]
+        .map(|share| share.mean.map(|mean| mean.0))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Processes {
+    /// From then on, memory and swap are PSS. Before, they are RSS.
+    pub pss_from_ms: Option<u64>,
+    /// The most descendants at once that require root. No figure has them.
+    pub left_out: u64,
+    /// The chosen one first, then those with the largest share of any figure.
+    pub listed: Vec<Process>,
+    /// The mean of everything that is not listed.
+    pub others: BTreeMap<Name, Option<Figure>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -389,6 +435,9 @@ pub struct Report {
     pub kernel_peak: KernelPeak,
     pub programs: Vec<Program>,
     pub children: Children,
+    /// Absent in version 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<Processes>,
     /// Absent in reports from before this was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<Gpu>,
@@ -498,8 +547,6 @@ impl Report {
             target.exe = Reading::Value(exe.clone());
         }
 
-        let children = &recorder.children;
-        let last_check = children.last_check;
         Report {
             schema_version: SCHEMA_VERSION,
             app_version: env!("CARGO_PKG_VERSION").into(),
@@ -544,18 +591,16 @@ impl Report {
                     end_ms: program.end_ms,
                     name: program.name.clone(),
                     exe: program.exe.clone(),
-                    rss_bytes: part(&program.rss),
+                    memory_bytes: part(&program.memory),
                     swap_bytes: part(&program.swap),
                     kernel_peak: program.peak.into(),
                 })
                 .collect(),
             children: Children {
-                last_check_ms: last_check.map(|(at_ms, _)| at_ms),
-                last_check_utc: last_check.map(|(_, utc_ms)| Utc(utc_ms)),
-                running: part(&children.count),
-                names: children.names.clone(),
+                running: None,
                 collected_cpu: whole(Metric::ChildrenCpu),
             },
+            processes: Some(processes(recorder, facts.target.pid)),
             gpu: Some(facts.gpu.clone()),
             host: Host {
                 totals: named(true).collect(),
@@ -590,7 +635,68 @@ impl Report {
                 version.schema_version
             ));
         }
-        serde_json::from_slice(bytes).map_err(|error| format!("not a valid report: {error}"))
+        let mut report: Report = serde_json::from_slice(bytes)
+            .map_err(|error| format!("not a valid report: {error}"))?;
+        if version.schema_version == 1 {
+            report.rename("rss_bytes", Metric::Memory.name());
+        }
+        Ok(report)
+    }
+
+    fn rename(&mut self, old: &str, new: &'static str) {
+        fn rename<T>(map: &mut BTreeMap<Name, T>, old: &str, new: &'static str) {
+            if let Some(value) = map.remove(old) {
+                map.insert(new.into(), value);
+            }
+        }
+        rename(&mut self.totals, old, new);
+        rename(&mut self.coverage.metrics, old, new);
+        for slot in &mut self.timeline {
+            rename(&mut slot.figures, old, new);
+        }
+        for sample in &mut self.recent {
+            rename(&mut sample.readings, old, new);
+        }
+    }
+}
+
+fn processes(recorder: &Recorder, chosen: u32) -> Processes {
+    let mut others = LISTED.map(|metric| recorder.track(metric).total.mean());
+    let listed = recorder.processes(chosen).into_iter().map(|process| {
+        let shares = recorder.shares(process);
+        for (rest, (mean, _)) in others.iter_mut().zip(shares) {
+            *rest = rest.zip(mean).map(|(rest, mean)| rest - mean);
+        }
+        let shares = shares.map(|(mean, max)| Share {
+            mean: mean.map(Figure),
+            max: max.map(Figure),
+        });
+        let [cpu_percent, memory_bytes, gpu_percent, gpu_memory_bytes] = shares;
+        Process {
+            pid: process.pid,
+            start_ticks: process.start_ticks,
+            name: process.name.clone(),
+            first_ms: process.first_ms,
+            last_ms: process.last_ms,
+            cpu_percent,
+            memory_bytes,
+            gpu_percent,
+            gpu_memory_bytes,
+        }
+    });
+    Processes {
+        pss_from_ms: recorder.pss_from_ms,
+        left_out: recorder.left_out,
+        listed: listed.collect(),
+        // Rounding can leave a trace of what adds up to nothing.
+        others: LISTED
+            .into_iter()
+            .zip(others)
+            .map(|(metric, rest)| {
+                let rest = rest.map(|rest| Figure((rest * 1000.0).round().max(0.0) / 1000.0));
+                (metric.name().into(), rest)
+            })
+            .collect(),
     }
 }
 
@@ -650,7 +756,6 @@ fn coverage(recorder: &Recorder, target: &Target) -> Coverage {
     };
     add("name", &recorder.name_stat);
     add("exe", &recorder.exe_stat);
-    add("children", &recorder.children.count);
     let missing = target.control_group.reason().map(|reason| (reason, 1));
     let readings = u64::from(missing.is_none());
     metrics.insert(
@@ -787,9 +892,10 @@ fn plural(count: u64, one: &str, many: &str) -> String {
 }
 
 type RowKind = (&'static str, Metric, fn(f64) -> String);
-const ROWS: [RowKind; 13] = [
+const ROWS: [RowKind; 14] = [
+    ("Processes", Metric::Processes, count),
     ("CPU", Metric::Cpu, percent),
-    ("Memory", Metric::Rss, bytes),
+    ("Memory", Metric::Memory, bytes),
     ("Swap", Metric::Swap, bytes),
     ("Threads", Metric::Threads, count),
     ("Descriptors", Metric::Descriptors, count),
@@ -805,6 +911,9 @@ const ROWS: [RowKind; 13] = [
 const COLUMN: usize = 11;
 const WIDEST: usize = 100;
 const NARROWEST_CHART: usize = 8;
+const NAME_COLUMN: usize = 22;
+/// In the summary. The report has more.
+const MOST_LISTED: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Style {
@@ -1072,7 +1181,9 @@ pub fn panel(recorder: &Recorder, facts: &Facts, now_ms: u64, columns: usize) ->
             found,
             slots.max(now_ms / recorder.width_ms + 1),
         );
-        if metric == Metric::Descriptors && value(metric).is_some() {
+        // It applies to each process by itself, and not to their sum.
+        let is_alone = value(Metric::Processes) == Some(1.0);
+        if metric == Metric::Descriptors && value(metric).is_some() && is_alone {
             row.beside = Some(soft_limit(value(Metric::DescriptorLimit)));
         }
         row
@@ -1171,7 +1282,7 @@ impl Report {
                 }),
                 self.duration_ms / slot_ms + 1,
             );
-            if metric == Metric::Descriptors && total.last.is_some() {
+            if metric == Metric::Descriptors && total.last.is_some() && !self.had_children() {
                 let limit = self.total(Metric::DescriptorLimit);
                 row.beside = Some(soft_limit(limit.and_then(|limit| point(limit.last))));
             }
@@ -1184,6 +1295,7 @@ impl Report {
         let mut lines = header(label, self.target_name(), self.target.pid, time, width);
         lines.push(Line::default());
         lines.extend(table(&["mean", "max", "last"], &rows, width));
+        lines.extend(self.process_list(width));
         let notes = self.notes(view);
         if !notes.is_empty() {
             lines.push(Line::default());
@@ -1192,6 +1304,75 @@ impl Report {
             let mut line = Line::new(Style::Plain, "  ");
             line.add(style, note);
             lines.push(line);
+        }
+        lines
+    }
+
+    fn had_children(&self) -> bool {
+        let most = self.total(Metric::Processes).and_then(|total| total.max);
+        most.is_some_and(|most| most.value.0 > 1.0)
+    }
+
+    /// Which process the means in the rows come from.
+    fn process_list(&self, width: usize) -> Vec<Line> {
+        const SHOW: [fn(f64) -> String; LISTED.len()] = [percent, bytes, percent, bytes];
+        let found = self.processes.as_ref();
+        let Some(processes) = found.filter(|found| !found.listed.is_empty()) else {
+            return Vec::new();
+        };
+        let mut others = LISTED.map(|metric| {
+            let others = processes.others.get(metric.name()).copied();
+            others.flatten().map(|mean| mean.0)
+        });
+        let (shown, rest) = processes
+            .listed
+            .split_at(processes.listed.len().min(MOST_LISTED));
+        for process in rest {
+            for (others, mean) in others.iter_mut().zip(process.means()) {
+                *others = others.zip(mean).map(|(others, mean)| others + mean);
+            }
+        }
+        let figures = |means: [Option<f64>; LISTED.len()]| -> [String; LISTED.len()] {
+            std::array::from_fn(|i| means[i].map_or("n/a".into(), SHOW[i]))
+        };
+        let others = figures(others);
+        let is_nothing = |figure: &String| ["0", "0%", "n/a"].contains(&figure.as_str());
+        let has_others = !rest.is_empty() || !others.iter().all(is_nothing);
+        if !self.had_children() && !has_others {
+            return Vec::new();
+        }
+
+        let is_wide = 2 + NAME_COLUMN + LISTED.len() * COLUMN <= width;
+        let line = |style: Style, name: String, figures: [String; LISTED.len()]| {
+            if !is_wide {
+                let figures = figures.join(" ");
+                let name = fit(&name, width.saturating_sub(columns(&figures) + 1));
+                return Line::new(style, format!("{name} {figures}"));
+            }
+            let mut line = Line::new(Style::Dim, format!("  {name}"));
+            line.add(
+                Style::Plain,
+                " ".repeat(NAME_COLUMN.saturating_sub(columns(&name))),
+            );
+            for figure in figures {
+                line.add(style, format!("{figure:>COLUMN$}"));
+            }
+            line
+        };
+        let heads = ["CPU", "Memory", "GPU", "GPU memory"].map(String::from);
+        let mut lines = vec![
+            Line::default(),
+            line(Style::Dim, "Mean per process".into(), heads),
+        ];
+        for process in shown {
+            let pid = process.pid.to_string();
+            let name = escape(process.name.as_deref().unwrap_or("unknown"));
+            let name = fit(&name, NAME_COLUMN - pid.len() - 1);
+            let figures = figures(process.means());
+            lines.push(line(Style::Plain, format!("{name} {pid}"), figures));
+        }
+        if has_others {
+            lines.push(line(Style::Plain, "Others".into(), others));
         }
         lines
     }
@@ -1266,7 +1447,17 @@ impl Report {
         if let Some(peak) = self.hidden_peak() {
             note(format!("Memory reached {} between samples", bytes(peak)));
         }
-        let children = self.children.running.last;
+        match self.processes.as_ref().map_or(0, |found| found.left_out) {
+            0 => {}
+            left_out if self.analyzer.collector.is_some() => {
+                let left_out = plural(left_out, "process", "processes");
+                note(format!("{left_out} not readable, not included"));
+            }
+            1 => note("1 process requires root, not included".into()),
+            left_out => note(format!("{left_out} processes require root, not included")),
+        }
+        let children = self.children.running.as_ref();
+        let children = children.and_then(|running| running.last);
         if let Some(children) = children.filter(|children| children.value.0 > 0.0) {
             let children = plural(children.value.0 as u64, "running child", "running children");
             note(format!("{children}, not included"));
@@ -1279,11 +1470,16 @@ impl Report {
         notes
     }
 
+    /// The kernel has such a peak only for each process by itself.
     fn hidden_peak(&self) -> Option<f64> {
+        let processes = self.processes.as_ref();
+        if processes.is_some_and(|found| found.pss_from_ms.is_some()) {
+            return None;
+        }
         let peaks = self.programs.iter().map(|program| &program.kernel_peak);
         let rose = peaks.filter(|peak| peak.rose == Some(true));
         let highest = rose.filter_map(|peak| peak.latest_bytes.value()).max()?;
-        let sampled = self.total(Metric::Rss)?.max?.value.0;
+        let sampled = self.total(Metric::Memory)?.max?.value.0;
         let peak = *highest as f64;
         (peak > sampled && bytes(peak) != bytes(sampled)).then_some(peak)
     }
@@ -1313,8 +1509,8 @@ impl Report {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::timeline::Running;
-    use crate::timeline::tests::{FAILED, exe, recorder, sample};
+    use crate::timeline::Part;
+    use crate::timeline::tests::{FAILED, add_group, exe, part, recorder, sample};
 
     pub fn facts() -> Facts {
         Facts {
@@ -1441,7 +1637,7 @@ pub mod tests {
             assert_eq!(json.pointer(pointer), Some(&expected), "{pointer}");
         };
         use serde_json::json;
-        expect("/schema_version", json!(1));
+        expect("/schema_version", json!(2));
         expect("/app_version", json!(env!("CARGO_PKG_VERSION")));
         expect("/state", json!("complete"));
         expect(
@@ -1481,7 +1677,7 @@ pub mod tests {
     #[test]
     fn every_listed_part_is_present() {
         let mut recorder = with(Metric::ReadBytes, &[FAILED, FAILED]);
-        recorder.children(0, 0, Reading::Value(Running::default()));
+        add_group(&mut recorder, 0, 0, vec![part(42, 7, 0, 1)]);
         let report = build(&recorder, None);
         let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
         for part in [
@@ -1523,14 +1719,23 @@ pub mod tests {
             "resolution/recent_from_ms",
             "host/timeline/0/available_bytes",
             "host/recent/0/oom_kills",
-            "children/running/first",
-            "children/running/min",
-            "children/running/max",
-            "children/running/last",
             "gpu/used",
-            "children/names",
             "children/collected_cpu/change",
-            "children/last_check_utc",
+            "processes/pss_from_ms",
+            "processes/left_out",
+            "processes/listed/0/pid",
+            "processes/listed/0/start_ticks",
+            "processes/listed/0/name",
+            "processes/listed/0/first_ms",
+            "processes/listed/0/last_ms",
+            "processes/listed/0/cpu_percent/mean",
+            "processes/listed/0/memory_bytes/max",
+            "processes/listed/0/gpu_percent/mean",
+            "processes/listed/0/gpu_memory_bytes/max",
+            "processes/others/cpu_percent",
+            "processes/others/memory_bytes",
+            "processes/others/gpu_percent",
+            "processes/others/gpu_memory_bytes",
             "timeline/0/start_utc",
             "recent/0/utc",
             "events",
@@ -1555,24 +1760,20 @@ pub mod tests {
             assert!(json["coverage"]["metrics"].get(metric.raw_name()).is_some());
         }
         assert_eq!(json["totals"]["read_bytes_per_s"]["missing"]["failed"], 2);
+        assert!(json.pointer("/children/running").is_none());
     }
 
     #[test]
     fn a_report_survives_being_saved_and_opened() {
         let mut recorder = with(
-            Metric::Rss,
+            Metric::Memory,
             &[Reading::Value(100 << 20), FAILED, Reading::Value(1 << 20)],
         );
-        recorder.children(
-            2000,
+        add_group(
+            &mut recorder,
             0,
-            Reading::Value(
-                std::iter::once(Child {
-                    pid: 9,
-                    name: "kid".into(),
-                })
-                .collect(),
-            ),
+            0,
+            vec![part(42, 7, 0, 1), part(43, 8, 0, 1)],
         );
         let report = build(&recorder, Some((StopReason::Duration, None)));
         let json = report.to_json();
@@ -1583,7 +1784,7 @@ pub mod tests {
 
     #[test]
     fn a_lost_connection_leaves_an_incomplete_report() {
-        let mut recorder = with(Metric::Rss, &[Reading::Value(1), Reading::Value(2)]);
+        let mut recorder = with(Metric::Memory, &[Reading::Value(1), Reading::Value(2)]);
         recorder.close(None);
         let report = build(&recorder, Some((StopReason::ConnectionLost, None)));
         assert_eq!(report.state, State::Incomplete);
@@ -1612,11 +1813,11 @@ pub mod tests {
 
     #[test]
     fn a_newer_format_is_refused_by_name() {
-        let json = build(&with(Metric::Rss, &[FAILED]), None).to_json();
-        let newer = json.replace("\"schema_version\":1", "\"schema_version\":2");
+        let json = build(&with(Metric::Memory, &[FAILED]), None).to_json();
+        let newer = json.replace("\"schema_version\":2", "\"schema_version\":3");
         let error = Report::parse(newer.as_bytes()).unwrap_err();
         assert!(
-            error.contains("version 2") && error.contains("version 1"),
+            error.contains("version 3") && error.contains("version 2"),
             "{error}"
         );
         assert!(
@@ -1658,7 +1859,7 @@ pub mod tests {
             let mut set = |metric: Metric, value| {
                 sample.readings.values[metric as usize] = Reading::Value(value);
             };
-            set(Metric::Rss, rss << 20);
+            set(Metric::Memory, rss << 20);
             set(Metric::Cpu, cpu);
             set(Metric::Descriptors, fds);
             set(Metric::DescriptorLimit, 1024);
@@ -1677,6 +1878,7 @@ pub mod tests {
 a label  target 42                                       15 Jan 2027 08:00 · 3 s
 
                     mean        max       last
+  Processes            1          1          1
   CPU               100%       250%         0%  ·▂█▁
   Memory          44 MiB    100 MiB     25 MiB  ▁▅█▃
   Swap               n/a        n/a        n/a
@@ -1697,7 +1899,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
     #[test]
     fn the_panel_has_the_same_rows() {
         let recorder = with(
-            Metric::Rss,
+            Metric::Memory,
             &[Reading::Value(1 << 20), FAILED, Reading::Value(4 << 20)],
         );
         let mut facts = facts();
@@ -1713,7 +1915,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let text = print(&panel(&recorder, &facts, 2_500, 77));
         assert!(text.lines().next().unwrap().ends_with(" 0:00:02 / 0:00:30"));
 
-        let missing = with(Metric::Rss, &[Reading::Value(1), FAILED]);
+        let missing = with(Metric::Memory, &[Reading::Value(1), FAILED]);
         let text = print(&panel(&missing, &facts, 1_000, 77));
         assert_eq!(row(&text, "Memory"), "Memory             n/a  █·");
         let cpu = [Reading::Value(1), Reading::Value(9), FAILED];
@@ -1791,7 +1993,9 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
     fn a_report_from_before_the_later_rows_still_opens() {
         let report = build(&recorder_with_one_sample(), None);
         let mut json = serde_json::to_value(&report).unwrap();
-        json.as_object_mut().unwrap().remove("gpu").unwrap();
+        for part in ["gpu", "processes"] {
+            json.as_object_mut().unwrap().remove(part).unwrap();
+        }
         assert!(!json.to_string().contains("gpu") && !json.to_string().contains("sockets"));
         let opened = Report::parse(json.to_string().as_bytes()).unwrap();
         assert!(opened.gpu.is_none());
@@ -1803,8 +2007,114 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         assert_eq!(serde_json::to_value(&opened).unwrap(), json);
     }
 
+    /// Version 1 had another name for memory, and children beside the figures.
+    #[test]
+    fn a_report_from_before_child_processes_still_opens() {
+        let report = build(&recorder_with_one_sample(), None);
+        let mut json = serde_json::to_value(&report).unwrap();
+        json["schema_version"] = 1.into();
+        json.as_object_mut().unwrap().remove("processes").unwrap();
+        json["children"]["running"] = json["totals"]["threads"].clone();
+        json["children"]["running"]["last"]["value"] = 2.into();
+        json["children"]["names"] = serde_json::json!([{"pid": 43, "name": "kid"}]);
+        json["children"]["last_check_ms"] = 0.into();
+        for map in ["/totals", "/coverage/metrics", "/timeline/0", "/recent/0"] {
+            let map = json.pointer_mut(map).unwrap().as_object_mut().unwrap();
+            map.remove("processes").unwrap();
+        }
+        let old = json
+            .to_string()
+            .replace("\"memory_bytes\"", "\"rss_bytes\"");
+        assert!(old.contains("\"rss_bytes\"") && !old.contains("processes"));
+        let text = summary(&Report::parse(old.as_bytes()).unwrap());
+        assert!(row(&text, "Memory").ends_with(" 1.0 MiB    1.0 MiB    1.0 MiB"));
+        assert!(row(&text, "Processes").ends_with(" n/a        n/a        n/a"));
+        assert!(text.contains("\n  2 running children, not included\n"));
+        assert!(!text.contains("Mean per process"));
+    }
+
+    fn family() -> Report {
+        let mut recorder = recorder();
+        let gib = 1 << 30;
+        let parts = |cpu: u64| {
+            let child =
+                |pid: u32| part(pid, 8, cpu * u64::from(pid - 42), u64::from(pid) * gib / 8);
+            std::iter::once(part(42, 7, 0, gib))
+                .chain((43..49).map(child))
+                .collect()
+        };
+        for step in 0..3 {
+            add_group(&mut recorder, step * 30, 0, parts(step));
+        }
+        build(&recorder, Some((StopReason::Interrupt, None)))
+    }
+
+    #[test]
+    fn the_list_adds_up_to_the_rows() {
+        let text = summary(&family());
+        let expected = "
+  Processes            7          7          7
+  CPU                30%        30%        30%
+  Memory          35 GiB     35 GiB     35 GiB
+";
+        assert!(text.contains(expected), "{text}");
+        let expected = "
+  Mean per process              CPU     Memory        GPU GPU memory
+  process 42 42                  0%    1.0 GiB        n/a        n/a
+  process 48 48                  6%    6.0 GiB        n/a        n/a
+  process 47 47                  5%    5.9 GiB        n/a        n/a
+  process 46 46                  4%    5.8 GiB        n/a        n/a
+  process 45 45                  3%    5.6 GiB        n/a        n/a
+  Others                        12%     11 GiB        n/a        n/a
+";
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("soft limit"));
+
+        // The work of a child that no sample saw.
+        let mut recorder = recorder();
+        for ticks in [0, 0, 60] {
+            add_group(&mut recorder, ticks, 0, vec![part(42, 7, 0, 1 << 20)]);
+        }
+        let text = summary(&build(&recorder, None));
+        let expected = "
+  process 42 42                  0%    1.0 MiB        n/a        n/a
+  Others                        30%          0        n/a        n/a
+";
+        assert!(text.contains(expected), "{text}");
+    }
+
+    #[test]
+    fn a_program_without_children_has_no_list() {
+        let mut recorder = recorder();
+        for ticks in [0, 50, 60] {
+            add_group(&mut recorder, ticks, 0, vec![part(42, 7, ticks, 1 << 20)]);
+        }
+        let text = summary(&build(&recorder, None));
+        assert!(!text.contains("Mean per process") && !text.contains("Others"));
+        assert!(text.contains("  soft limit 0\n"), "{text}");
+    }
+
+    #[test]
+    fn a_hundred_processes_are_saved_and_the_rest_is_added_up() {
+        let mut recorder = recorder();
+        for step in 0..2 {
+            let child = |i: u32| part(100 + i, 8, step * u64::from(i), u64::from(i) * 10);
+            let children = (1..120).map(child);
+            let chosen = part(42, 7, 0, 1000);
+            let parts = std::iter::once(chosen).chain(children).collect();
+            add_group(&mut recorder, step * 7140, 0, parts);
+        }
+        let processes = build(&recorder, None).processes.unwrap();
+        let pids: Vec<_> = processes.listed.iter().map(|process| process.pid).collect();
+        assert_eq!((pids.len(), pids[0]), (100, 42));
+        assert!(pids[1..].iter().rev().copied().eq(121..220));
+        // Those that used 1 to 20 percent.
+        assert_eq!(processes.others["cpu_percent"], Some(Figure(210.0)));
+        assert_eq!(processes.others["memory_bytes"], Some(Figure(2100.0)));
+    }
+
     fn recorder_with_one_sample() -> Recorder {
-        with(Metric::Rss, &[Reading::Value(1 << 20)])
+        with(Metric::Memory, &[Reading::Value(1 << 20)])
     }
 
     #[test]
@@ -1832,11 +2142,14 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
                     Metric::Threads | Metric::Descriptors => seq * 3_000,
                     _ if crate::timeline::KINDS.contains(&metric) => seq * 3_000,
                     Metric::DescriptorLimit => 1024,
+                    Metric::Processes => 9,
                     Metric::Gpu => seq,
                     _ => seq * seq * 77_777,
                 };
                 sample.readings.values[metric as usize] = Reading::Value(step);
             }
+            let child = |pid: u32| part(4_000_000 + pid, 8, seq * 100, seq * 77_777);
+            sample.group.parts = (0..9).map(child).collect();
             recorder.sample(sample).unwrap();
         }
         let mut facts = facts();
@@ -1849,7 +2162,8 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             let lines = report.summary(&view);
             assert!(
                 lines.iter().all(|line| line.width() <= columns),
-                "{columns}"
+                "{columns}: {}",
+                print(&lines)
             );
             let text = print(&lines);
             for (label, metric, show) in ROWS {
@@ -1887,6 +2201,8 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
 
         let limit = report.totals.get_mut("descriptor_soft_limit").unwrap();
         limit.last.as_mut().unwrap().value = Figure(1_073_741_816.0);
+        let processes = report.totals.get_mut("processes").unwrap();
+        processes.max.as_mut().unwrap().value = Figure(1.0);
         let text = summary(&report);
         assert!(text.contains("\n    soft limit 1,073,741,816\n"), "{text}");
         assert!(row(&text, "CPU").contains('█'), "{text}");
@@ -1905,7 +2221,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
     #[test]
     fn a_recording_without_events_has_no_notes() {
         let report = build(
-            &with(Metric::Rss, &[Reading::Value(1), Reading::Value(2)]),
+            &with(Metric::Memory, &[Reading::Value(1), Reading::Value(2)]),
             Some((StopReason::Interrupt, None)),
         );
         assert!(notes(&report, &view()).is_empty());
@@ -1921,7 +2237,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
     #[test]
     fn failed_readings_are_one_note() {
         let (value, end) = (Reading::Value(100), Some((StopReason::Interrupt, None)));
-        let once = with(Metric::Rss, &[value.clone(), FAILED, value.clone()]);
+        let once = with(Metric::Memory, &[value.clone(), FAILED, value.clone()]);
         assert_eq!(notes(&build(&once, end), &view()), ["1 gap, 1 s in total"]);
 
         let mut recorder = recorder();
@@ -1943,7 +2259,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             ["2 gaps, 2 s in total"]
         );
 
-        let never = build(&with(Metric::Rss, &[FAILED, FAILED]), end);
+        let never = build(&with(Metric::Memory, &[FAILED, FAILED]), end);
         assert!(notes(&never, &view()).is_empty());
     }
 
@@ -1981,7 +2297,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
     #[test]
     fn every_ending_has_its_own_words() {
         use crate::linux::NoExit;
-        let recorder = with(Metric::Rss, &[Reading::Value(1)]);
+        let recorder = with(Metric::Memory, &[Reading::Value(1)]);
         let ended = |reason, exit| notes(&build(&recorder, Some((reason, exit))), &view());
         let exited = |exit| ended(StopReason::TargetExited, Some(exit));
         assert_eq!(exited(Exit::Signal(11)), ["Killed by SIGSEGV"]);
@@ -2016,26 +2332,23 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
     #[test]
     fn every_other_case_has_its_note() {
         let mut recorder = with(
-            Metric::Rss,
+            Metric::Memory,
             &[Reading::Value(10 << 20), Reading::Value(20 << 20)],
         );
-        let kids = |count| {
-            Reading::Value(
-                (0..count)
-                    .map(|pid| Child {
-                        pid,
-                        name: "kid".into(),
-                    })
-                    .collect(),
-            )
+        let leave_out = |recorder: &mut Recorder, left_out| {
+            let mut sample = sample(recorder.taken + 1, recorder.taken * 1000);
+            sample.readings.values[Metric::Memory as usize] = Reading::Value(1);
+            sample.group.left_out = left_out;
+            recorder.sample(sample).unwrap();
         };
-        recorder.children(1000, 0, kids(1));
+        leave_out(&mut recorder, 1);
         let end = Some((StopReason::Interrupt, None));
         assert_eq!(
             notes(&build(&recorder, end), &view()),
-            ["1 running child, not included"]
+            ["1 process requires root, not included"]
         );
-        recorder.children(1000, 0, kids(3));
+        leave_out(&mut recorder, 3);
+        leave_out(&mut recorder, 0);
         let mut report = build(&recorder, end);
         report.samples.skipped = 2;
         report.samples.dropped = 1;
@@ -2049,9 +2362,13 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
                 "1 sample dropped",
                 "Slept for 35 min",
                 "Memory reached 411 MiB between samples",
-                "3 running children, not included",
+                "3 processes require root, not included",
             ]
         );
+        report.analyzer.collector = Some(report.analyzer.total.clone());
+        let last = notes(&report, &view()).pop().unwrap();
+        assert_eq!(last, "3 processes not readable, not included");
+        report.analyzer.collector = None;
         report.programs[0].kernel_peak.rose = Some(false);
         assert!(!summary(&report).contains("Memory reached"));
         report.programs[0].kernel_peak.rose = Some(true);
@@ -2069,7 +2386,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
 
     #[test]
     fn a_report_without_its_writer_is_interrupted() {
-        let report = build(&with(Metric::Rss, &[Reading::Value(1)]), None);
+        let report = build(&with(Metric::Memory, &[Reading::Value(1)]), None);
         assert_eq!(report.state_text(true), "recording");
         assert_eq!(report.state_text(false), "interrupted");
         assert_eq!(
@@ -2092,13 +2409,13 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         for (seq, inode, rss) in [(1, 1, 312), (2, 1, 300), (3, 2, 2), (4, 2, 4)] {
             let mut sample = sample(seq, (seq - 1) * 1000);
             sample.readings.exe = exe(inode);
-            sample.readings.values[Metric::Rss as usize] = Reading::Value(rss << 20);
+            sample.readings.values[Metric::Memory as usize] = Reading::Value(rss << 20);
             sample.readings.values[Metric::PeakRss as usize] = Reading::Value(rss << 20);
             recorder.sample(sample).unwrap();
         }
         let mut report = build(&recorder, Some((StopReason::Interrupt, None)));
         assert_eq!(report.programs.len(), 2);
-        let highest = |i: usize| report.programs[i].rss_bytes.max.unwrap().value.0;
+        let highest = |i: usize| report.programs[i].memory_bytes.max.unwrap().value.0;
         assert_eq!(
             [highest(0), highest(1)],
             [f64::from(312 << 20), f64::from(4 << 20)]
@@ -2117,13 +2434,16 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let safe = r"a\u{1b}[2J\nFAKE  row)\u{202e}\u{2066}\u{9b}b";
         assert_eq!(escape(hostile), safe);
 
-        let mut report = build(&with(Metric::Rss, &[FAILED]), None);
+        let mut recorder = with(Metric::Memory, &[FAILED]);
+        let name = Some(hostile.into());
+        let named = Part {
+            name,
+            ..part(43, 8, 0, 1)
+        };
+        add_group(&mut recorder, 0, 0, vec![part(42, 7, 0, 1), named]);
+        let mut report = build(&recorder, None);
         report.settings.label = Some(hostile.into());
         report.target.name = Reading::Value(hostile.into());
-        report.children.names = vec![Child {
-            pid: 1,
-            name: hostile.into(),
-        }];
         let view = View {
             columns: 100,
             ..view()
@@ -2132,6 +2452,11 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
         let printed: Vec<_> = lines.iter().map(|line| line.text(false)).collect();
         assert!(printed.iter().all(|line| !line.contains(is_deceptive)));
         assert!(printed[0].starts_with(safe));
+        assert!(
+            printed
+                .iter()
+                .any(|line| line.contains(r"a\u{1b}[2J\nFAKE  … 43"))
+        );
 
         let json = report.to_json();
         assert!(!json.trim_end().contains(is_deceptive));

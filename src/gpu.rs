@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsString};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -17,7 +18,7 @@ use crate::linux::{self, Liveness};
 use crate::record::{FAILED, OK, own_use, read_clock};
 use crate::report::{Card, Gpu, Use};
 use crate::split;
-use crate::timeline::{Reading, Reason};
+use crate::timeline::{Part, Reading, Reason, sum};
 use nvml::{Code, Library};
 
 pub const READER: &str = "pa-gpu";
@@ -28,7 +29,7 @@ const START_LIMIT: Duration = Duration::from_secs(1);
 const ANSWER_LIMIT: Duration = Duration::from_millis(100);
 const END_LIMIT: Duration = Duration::from_secs(1);
 const STEP: Duration = Duration::from_millis(5);
-const LONGEST_ANSWER: usize = 16 * 1024;
+const LONGEST_MESSAGE: usize = 128 * 1024;
 
 const LATE: &str = "the GPU reader did not answer in time";
 const ENDED: &str = "the GPU reader ended early";
@@ -73,7 +74,6 @@ impl Device {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hello {
-    opened_ns: u64,
     driver: String,
     cards: Vec<Card>,
 }
@@ -83,6 +83,8 @@ struct Hello {
 struct Answer {
     /// None if there is nothing to add to the recording.
     figures: Option<Figures>,
+    /// Those that the driver knows.
+    programs: Vec<(u32, [u64; 2])>,
     problem: Option<String>,
     own: Use,
 }
@@ -95,7 +97,7 @@ enum Trouble {
 struct Link {
     socket: OwnedFd,
     started: Instant,
-    opened_ns: Option<u64>,
+    is_ready: bool,
     is_busy: bool,
 }
 
@@ -120,7 +122,7 @@ impl Reader {
                 let link = Link {
                     socket,
                     started: Instant::now(),
-                    opened_ns: None,
+                    is_ready: false,
                     is_busy: false,
                 };
                 (Some(process), Ok(link))
@@ -138,13 +140,13 @@ impl Reader {
     /// Returns None if no reading was due. `planned_ms` is when the sample
     /// should have been taken, because a sample that is a little early would
     /// otherwise lose its reading.
-    pub fn read(&mut self, planned_ms: u64, at_ns: u64, gpu: &mut Gpu) -> Option<Figures> {
+    pub fn read(&mut self, planned_ms: u64, parts: &mut [Part], gpu: &mut Gpu) -> Option<Figures> {
         let last_ms = self.last_ms;
         if last_ms.is_some_and(|last_ms| planned_ms.saturating_sub(last_ms) < PERIOD_MS) {
             return None;
         }
         let asked = match &mut self.link {
-            Ok(link) => link.ask(at_ns, gpu),
+            Ok(link) => link.ask(parts, gpu),
             Err(problem) => Err(Trouble::Ended(problem.clone())),
         };
         let problem = match asked {
@@ -155,6 +157,11 @@ impl Reader {
                 let figures = answer.figures.iter().flatten();
                 gpu.answered |= figures.clone().any(|figure| figure.value().is_some());
                 gpu.problem = answer.problem.or(gpu.problem.take());
+                for part in parts {
+                    let mut programs = answer.programs.iter();
+                    let own = programs.find(|(pid, _)| *pid == part.pid);
+                    part.gpu = own.map(|(_, figures)| *figures);
+                }
                 return answer.figures;
             }
             Err(Trouble::Late) => LATE.into(),
@@ -192,32 +199,29 @@ impl Reader {
 }
 
 impl Link {
-    fn ask(&mut self, at_ns: u64, gpu: &mut Gpu) -> Result<Option<Answer>, Trouble> {
-        let opened_ns = match self.opened_ns {
-            Some(opened_ns) => opened_ns,
-            None => match receive::<Result<Hello, String>>(&self.socket, Duration::ZERO)? {
+    fn ask(&mut self, parts: &[Part], gpu: &mut Gpu) -> Result<Option<Answer>, Trouble> {
+        if !self.is_ready {
+            match receive::<Result<Hello, String>>(&self.socket, Duration::ZERO)? {
                 Some(hello) => {
                     let hello = hello.map_err(Trouble::Ended)?;
                     gpu.driver = Some(hello.driver);
                     gpu.cards = hello.cards;
-                    *self.opened_ns.insert(hello.opened_ns)
+                    self.is_ready = true;
                 }
                 None if self.started.elapsed() < START_LIMIT => return Ok(None),
                 None => return Err(Trouble::Late),
-            },
-        };
+            }
+        }
         if self.is_busy {
             let late: Option<Answer> = receive(&self.socket, Duration::ZERO)?;
             late.ok_or(Trouble::Late)?;
             self.is_busy = false;
         }
-        // Only a later sample proves that the reader's handle is on the target.
-        if at_ns <= opened_ns {
-            return Ok(None);
-        }
+        let programs: Vec<_> = parts.iter().map(|p| (p.pid, p.start_ticks)).collect();
+        let question = serde_json::to_vec(&programs).map_err(|_| Trouble::Ended(ENDED.into()))?;
         send(
             &self.socket,
-            b"?",
+            &question,
             SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
         )
         .map_err(|_| Trouble::Ended(ENDED.into()))?;
@@ -231,12 +235,12 @@ impl Link {
 /// Returns None if nothing came in time.
 fn receive<T: DeserializeOwned>(socket: &OwnedFd, wait: Duration) -> Result<Option<T>, Trouble> {
     let deadline = Instant::now() + wait;
-    let mut buffer = vec![0; LONGEST_ANSWER + 1];
+    let mut buffer = vec![0; LONGEST_MESSAGE + 1];
     loop {
         match recv(socket, buffer.as_mut_slice(), RecvFlags::DONTWAIT) {
             Ok((0, _)) => return Err(Trouble::Ended(ENDED.into())),
             Ok((length, _)) => {
-                let answer = buffer.get(..length).filter(|_| length <= LONGEST_ANSWER);
+                let answer = buffer.get(..length).filter(|_| length <= LONGEST_MESSAGE);
                 let answer = answer.and_then(|answer| serde_json::from_slice(answer).ok());
                 return match answer {
                     Some(answer) => Ok(Some(answer)),
@@ -269,7 +273,7 @@ fn known<T>(found: Result<T, Code>) -> Reading<T> {
     }
 }
 
-/// Finds the target's memory in the lists of graphics and compute programs. A
+/// Finds a program's memory in the lists of graphics and compute programs. A
 /// program that is in both has its full memory in each.
 fn held(pid: u32, lists: &[Result<Vec<nvml::Process>, Code>; 2]) -> Result<Option<u64>, Code> {
     let listed = lists.iter().flatten().flatten();
@@ -288,7 +292,7 @@ fn held(pid: u32, lists: &[Result<Vec<nvml::Process>, Code>; 2]) -> Result<Optio
 type Found = Result<Option<[Result<u64, Code>; 2]>, Code>;
 
 /// Adds up all cards. One missing figure makes the sum missing. Returns None if
-/// no card knows the target.
+/// no card knows the program.
 fn total(cards: &[Found]) -> (Option<Figures>, Option<Code>) {
     let mut sums: Option<[Result<u64, Code>; 2]> = None;
     for card in cards {
@@ -307,10 +311,9 @@ fn total(cards: &[Found]) -> (Option<Figures>, Option<Code>) {
 }
 
 struct Source {
-    pid: u32,
-    handle: OwnedFd,
     library: Library,
-    cards: Vec<(Result<nvml::Device, Code>, bool)>,
+    /// With the programs that the card has ever listed.
+    cards: Vec<(Result<nvml::Device, Code>, BTreeSet<u32>)>,
     sees_every_program: bool,
 }
 
@@ -320,13 +323,18 @@ fn is_first_pid_namespace() -> bool {
     std::fs::read_link("/proc/self/ns/pid").is_ok_and(|link| link.as_os_str() == FIRST)
 }
 
-impl Source {
-    fn open(pid: u32) -> Result<(Source, Hello), String> {
-        let raw_pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
-        let handle = pidfd_open(raw_pid.ok_or("invalid PID")?, PidfdFlags::empty())
-            .map_err(|error| format!("cannot observe the process: {error}"))?;
-        let opened_ns = read_clock(ClockId::Monotonic);
+fn is_alive(pid: u32, start_ticks: u64) -> bool {
+    if std::fs::exists(format!("/proc/{pid}/stat")).unwrap_or(false) {
+        return linux::has_not_ended(pid, start_ticks);
+    }
+    // Some systems hide the processes of other users, but not from this.
+    let pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
+    let handle = pid.and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
+    handle.is_some_and(|handle| linux::liveness(&handle) == Liveness::Alive)
+}
 
+impl Source {
+    fn open() -> Result<(Source, Hello), String> {
         let name = match test_folder() {
             Some(folder) => [folder.into_vec(), b"/libnvidia-ml.so.1".to_vec()].concat(),
             None => b"libnvidia-ml.so.1".to_vec(),
@@ -339,7 +347,6 @@ impl Source {
             return Err("the driver found no card".into());
         }
         let hello = Hello {
-            opened_ns,
             driver: library.driver().map_err(explain)?,
             cards: devices
                 .iter()
@@ -350,40 +357,86 @@ impl Source {
                 .collect(),
         };
         let source = Source {
-            pid,
-            handle,
             library,
-            cards: devices.into_iter().map(|device| (device, false)).collect(),
+            cards: devices
+                .into_iter()
+                .map(|device| (device, BTreeSet::new()))
+                .collect(),
             sees_every_program: is_first_pid_namespace(),
         };
         Ok((source, hello))
     }
 
-    fn read(&mut self) -> Answer {
+    /// The first program is the chosen one.
+    fn read(&mut self, programs: &[(u32, u64)]) -> Answer {
         let since_us = (read_clock(ClockId::Realtime) / 1000).saturating_sub(LOOK_BACK_US);
-        let (library, pid) = (&self.library, self.pid);
-        let cards = self.cards.iter_mut().map(|(device, was_listed)| {
-            let device = (*device)?;
-            let memory = held(pid, &library.processes(device))?;
-            *was_listed |= memory.is_some();
-            // The list of use can contain programs of other PID namespaces.
-            if !*was_listed {
-                return Ok(None);
-            }
-            let used = library.used(device, since_us).map(|programs| {
-                let own = programs.iter().filter(|program| program.pid == pid);
-                let latest = own.max_by_key(|program| program.at_us);
-                latest.map_or(0, |program| program.percent.into())
-            });
-            let memory = match memory {
-                Some(nvml::NOT_AVAILABLE) => Err(nvml::NOT_SUPPORTED),
-                memory => Ok(memory.unwrap_or(0)),
+        let library = &self.library;
+        let mut found: Vec<Vec<Found>> = programs.iter().map(|_| Vec::new()).collect();
+        for (device, listed) in &mut self.cards {
+            let lists = device.map(|device| library.processes(device));
+            let held: Vec<_> = programs
+                .iter()
+                .map(|(pid, _)| held(*pid, lists.as_ref().map_err(|code| *code)?))
+                .collect();
+            let holders = programs.iter().zip(&held);
+            let holders = holders.filter(|(_, held)| matches!(held, Ok(Some(_))));
+            listed.extend(holders.map(|((pid, _), _)| *pid));
+            listed.retain(|pid| programs.iter().any(|(other, _)| other == pid));
+            let used = match (*device, listed.is_empty()) {
+                (Ok(device), false) => library.used(device, since_us),
+                (device, _) => device.map(|_| Vec::new()),
             };
-            Ok(Some([used, memory]))
-        });
-        let cards: Vec<Found> = cards.collect();
-        let (figures, problem) = total(&cards);
-        let mut problem = problem.map(|code| self.library.describe(code));
+            for (((pid, _), held), found) in programs.iter().zip(held).zip(&mut found) {
+                found.push(held.map(|memory| {
+                    // The list of use can contain programs of other PID namespaces.
+                    if !listed.contains(pid) {
+                        return None;
+                    }
+                    let used = used.as_ref().map_err(|code| *code).map(|programs| {
+                        let own = programs.iter().filter(|program| program.pid == *pid);
+                        let latest = own.max_by_key(|program| program.at_us);
+                        latest.map_or(0, |program| program.percent.into())
+                    });
+                    let memory = match memory {
+                        Some(nvml::NOT_AVAILABLE) => Err(nvml::NOT_SUPPORTED),
+                        memory => Ok(memory.unwrap_or(0)),
+                    };
+                    Some([used, memory])
+                }));
+            }
+        }
+
+        let mut problem = None;
+        let mut figures: Option<Figures> = None;
+        let mut known = Vec::new();
+        for (i, (pid, start_ticks)) in programs.iter().enumerate() {
+            // Checked last, because the card may forget an exited program first.
+            if !is_alive(*pid, *start_ticks) {
+                if i == 0 {
+                    return Answer {
+                        figures: None,
+                        programs: Vec::new(),
+                        problem: None,
+                        own: own_use(0),
+                    };
+                }
+                continue;
+            }
+            let (Some(own), code) = total(&found[i]) else {
+                continue;
+            };
+            problem = problem.or(code.map(|code| library.describe(code)));
+            if let [Reading::Value(used), Reading::Value(memory)] = own {
+                known.push((*pid, [used, memory]));
+            }
+            figures = Some(match figures {
+                Some([used, memory]) => {
+                    let [own_use, own_memory] = own;
+                    [sum([used, own_use]), sum([memory, own_memory])]
+                }
+                None => own,
+            });
+        }
         let figures = figures.unwrap_or_else(|| {
             if self.sees_every_program {
                 return [Reading::Value(0), Reading::Value(0)];
@@ -391,12 +444,10 @@ impl Source {
             problem = Some(HIDDEN.into());
             [(); 2].map(|()| Reading::missing(Reason::Unsupported))
         });
-
-        // Checked last, because the card may forget an exited program first.
-        let is_alive = linux::liveness(&self.handle) == Liveness::Alive;
         Answer {
-            figures: is_alive.then_some(figures),
-            problem: problem.filter(|_| is_alive),
+            figures: Some(figures),
+            programs: known,
+            problem,
             own: own_use(0),
         }
     }
@@ -404,7 +455,7 @@ impl Source {
 
 /// The reader itself. It ends when the connection closes, or is ended with the
 /// process that started it, even while the library hangs.
-pub fn serve(pid: u32) -> u8 {
+pub fn serve() -> u8 {
     let is_ready = split::ignore_stop_signals().is_ok()
         && set_parent_process_death_signal(Some(Signal::KILL)).is_ok();
     let socket = std::io::stdin().as_fd().try_clone_to_owned();
@@ -416,7 +467,7 @@ pub fn serve(pid: u32) -> u8 {
         let sent = message.map(|message| send(&socket, &message, SendFlags::NOSIGNAL));
         sent.is_some_and(|sent| sent.is_ok())
     };
-    let (mut source, hello) = match Source::open(pid) {
+    let (mut source, hello) = match Source::open() {
         Ok((source, hello)) => (source, hello),
         Err(problem) => {
             say(serde_json::to_vec(&Err::<Hello, _>(problem)));
@@ -426,11 +477,18 @@ pub fn serve(pid: u32) -> u8 {
     if !say(serde_json::to_vec(&Ok::<_, String>(hello))) {
         return FAILED;
     }
+    let mut buffer = vec![0; LONGEST_MESSAGE];
     loop {
-        match recv(&socket, &mut [0; 1], RecvFlags::empty()) {
+        let length = match recv(&socket, buffer.as_mut_slice(), RecvFlags::empty()) {
             Err(Errno::INTR) => continue,
-            Ok((1.., _)) if say(serde_json::to_vec(&source.read())) => {}
+            Ok((length @ 1.., _)) => length,
             _ => return OK,
+        };
+        let programs = serde_json::from_slice::<Vec<(u32, u64)>>(&buffer[..length]);
+        let is_said =
+            programs.is_ok_and(|programs| say(serde_json::to_vec(&source.read(&programs))));
+        if !is_said {
+            return OK;
         }
     }
 }
@@ -665,8 +723,8 @@ mod nvml {
 mod tests {
     use super::*;
 
-    const FINE: &str = r#"{"figures":[30,{"missing":"failed"}],"problem":null,
-        "own":{"cpu_ms":1,"peak_memory_bytes":2,"report_bytes_written":0}}"#;
+    const FINE: &str = r#"{"figures":[30,{"missing":"failed"}],"programs":[[42,[30,5]]],
+        "problem":null,"own":{"cpu_ms":1,"peak_memory_bytes":2,"report_bytes_written":0}}"#;
 
     fn answered(message: &[u8]) -> Result<Answer, String> {
         let (ours, theirs) = split::pair().unwrap();
@@ -683,19 +741,20 @@ mod tests {
         let answer = answered(FINE.as_bytes()).unwrap();
         let failed = Reading::missing(Reason::Failed);
         assert_eq!(answer.figures, Some([Reading::Value(30), failed]));
+        assert_eq!(answer.programs, [(42, [30, 5])]);
 
-        let padded = |length: usize| format!("{FINE:<length$}");
-        assert!(answered(padded(LONGEST_ANSWER).as_bytes()).is_ok());
+        let padded = |length: usize| FINE.to_string() + &" ".repeat(length - FINE.len());
+        assert!(answered(padded(LONGEST_MESSAGE).as_bytes()).is_ok());
         for wrong in [
             FINE[..FINE.len() / 2].to_string(),
             FINE.replace("30", "\"30\""),
             FINE.replace("30", "-1"),
             FINE.replace("30", "1.5"),
-            FINE.replace("[30,", "["),
+            FINE.replace("[30,{", "[{"),
             FINE.replace("\"problem\":null,", "\"more\":1,"),
             FINE.replace("figures", "Figures"),
             format!("{FINE}{FINE}"),
-            padded(LONGEST_ANSWER + 1),
+            padded(LONGEST_MESSAGE + 1),
             "text".into(),
         ] {
             assert_eq!(answered(wrong.as_bytes()).err(), Some(MALFORMED.into()));

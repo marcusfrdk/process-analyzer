@@ -68,7 +68,7 @@ fn a_busy_process_shows_more_cpu_than_an_idle_one() {
 }
 
 #[test]
-fn collected_children_count_only_where_they_should() {
+fn collected_children_count_like_the_process_itself() {
     let home = Home::new("collected");
     let file = home.0.join("data");
     let mut target = Target::shell(&format!(
@@ -93,10 +93,10 @@ fn collected_children_count_only_where_they_should() {
     let child_ticks = report["children"]["collected_cpu"]["change"]
         .as_u64()
         .unwrap();
-    let own_ticks = report["totals"]["cpu_percent"]["change"].as_u64().unwrap();
+    let all_ticks = report["totals"]["cpu_percent"]["change"].as_u64().unwrap();
     assert!(
-        child_ticks > 10 && own_ticks * 4 < child_ticks,
-        "own {own_ticks}, child {child_ticks}"
+        child_ticks > 10 && (child_ticks..child_ticks * 5 / 4).contains(&all_ticks),
+        "all {all_ticks}, child {child_ticks}"
     );
     let written = report["totals"]["write_bytes_per_s"]["change"]
         .as_u64()
@@ -107,23 +107,6 @@ fn collected_children_count_only_where_they_should() {
         lines.find(|line| line.starts_with(label)).unwrap()
     };
     assert!(row("Write").contains(" MiB/s"), "{}", ended.out);
-    assert!(!ended.out.contains("child"), "{}", ended.out);
-}
-
-#[test]
-fn running_children_are_listed_apart() {
-    let home = Home::new("children");
-    let target = Target::shell("sleep 60 & echo $!; wait");
-    let recording = home.start(target.id(), &FAST);
-    let ended = recording.stop().expect(0);
-    let children = &home.report()["children"];
-    assert_eq!(children["running"]["last"]["value"], 1);
-    assert!(children["last_check_ms"].is_u64() && children["last_check_utc"].is_string());
-    let child = children["names"][0]["pid"].as_u64().unwrap();
-    let note = "\n  1 running child, not included\n";
-    assert!(ended.out.contains(note), "{}", ended.out);
-    let child = Pid::from_raw(child as i32).unwrap();
-    rustix::process::kill_process(child, Signal::KILL).unwrap();
 }
 
 #[test]
@@ -167,7 +150,7 @@ fn an_exited_target_ends_the_recording_without_zeros() {
     let report = home.report();
     assert_eq!(report["stop"]["reason"], "target_exited");
     assert_eq!(report["state"], "complete");
-    let rss = recent(&report, "rss_bytes");
+    let rss = recent(&report, "memory_bytes");
     assert!(
         rss.len() >= 3 && rss.iter().all(|rss| rss.as_u64().unwrap() > 0),
         "{rss:?}"
@@ -289,7 +272,7 @@ fn an_ended_main_thread_keeps_the_recording_going() {
             .all(|threads| threads == 2)
     );
     for metric in [
-        "rss_bytes",
+        "memory_bytes",
         "swap_bytes",
         "kernel_peak_rss_bytes",
         "descriptors",
@@ -597,12 +580,20 @@ fn private_details_of_the_target_are_never_stored() {
     let marker = "SECRETMARKER";
     let file = home.0.join(format!("file-{marker}"));
     fs::write(&file, marker).unwrap();
+    let folder = home.0.join(format!("folder-{marker}"));
+    fs::create_dir(&folder).unwrap();
     let script = format!(
         "import os, socket\n\
          file, local = open('{}'), socket.socket(socket.AF_UNIX)\n\
          local.bind('\\0{marker}' + str(os.getpid()))\n\
-         print('ready', flush=True); input()",
-        file.display()
+         child = os.fork()\n\
+         if child == 0:\n    \
+             os.chdir('{}')\n    \
+             print('ready', flush=True)\n    \
+             os.execve('/bin/sh', ['sh', '-c', 'read x', '{marker}'], {{'X': '{marker}'}})\n\
+         os.waitpid(child, 0)",
+        file.display(),
+        folder.display()
     );
     let mut command = Command::new("python3");
     command
@@ -620,6 +611,7 @@ fn private_details_of_the_target_are_never_stored() {
     ]))
     .expect(0);
     let text = fs::read_to_string(home.report_path().unwrap()).unwrap();
+    assert_eq!(recent(&home.report(), "processes")[0], 2);
     assert!(!text.contains(marker) && !ended.out.contains(marker) && !ended.err.contains(marker));
 }
 
@@ -743,7 +735,8 @@ fn shown(name: &str, size: (u16, u16), args: &[&str], change: fn(&mut Command)) 
     String::from_utf8(shown).unwrap()
 }
 
-const ROWS: [&str; 13] = [
+const ROWS: [&str; 14] = [
+    "Processes",
     "CPU",
     "Memory",
     "Swap",
@@ -765,8 +758,8 @@ fn the_panel_is_drawn_in_place_and_removed() {
     let draws: Vec<_> = written.split_inclusive("\x1b[J").collect();
     assert!(draws.len() > 4, "{written:?}");
     let panel = screen(&draws[..3].concat(), 90);
-    assert_eq!(panel.len(), 16, "{panel:#?}");
-    assert_eq!(panel[15], "", "the cursor has its own line");
+    assert_eq!(panel.len(), 17, "{panel:#?}");
+    assert_eq!(panel[16], "", "the cursor has its own line");
     assert!(panel[0].starts_with("my label  sh "), "{panel:#?}");
     assert!(panel[0].ends_with(" / 0:00:00"), "{panel:#?}");
     for (line, row) in panel[2..].iter().zip(ROWS) {
@@ -776,17 +769,17 @@ fn the_panel_is_drawn_in_place_and_removed() {
     let (before, path) = written.split_once("Saved /").unwrap();
     assert_eq!(path.matches('\n').count(), 1, "{path:?}");
     let end = summary_lines(before);
-    assert_eq!(end.len(), 17, "{end:#?}");
+    assert_eq!(end.len(), 18, "{end:#?}");
     assert!(end[0].starts_with("my label  sh ") && end[0].ends_with(" s"));
     for (line, row) in end[3..].iter().zip(ROWS) {
         assert!(line.trim_start().starts_with(row), "{end:#?}");
     }
-    assert_eq!(end[16], "");
+    assert_eq!(end[17], "");
 }
 
 #[test]
 fn a_low_terminal_shows_only_the_first_line() {
-    let written = shown("low", (90, 15), &[], |_| {});
+    let written = shown("low", (90, 16), &[], |_| {});
     let draws: Vec<_> = written.split_inclusive("\x1b[J").collect();
     let panel = screen(&draws[..3].concat(), 90);
     assert_eq!(panel.len(), 2, "{panel:#?}");
@@ -798,7 +791,7 @@ fn a_quiet_recording_has_no_panel() {
     let written = shown("quiet-terminal", (90, 30), &["--quiet"], |_| {});
     assert!(!written.contains("\x1b[K") && !written.contains("\x1b[J"));
     let (summary, _) = written.split_once("Saved /").unwrap();
-    assert_eq!(summary_lines(summary).len(), 17, "{summary:?}");
+    assert_eq!(summary_lines(summary).len(), 18, "{summary:?}");
 }
 
 #[test]

@@ -15,24 +15,25 @@ use serde::{Deserialize, Serialize};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::gpu::{self, Device, Figures};
-use crate::linux::{self, Exit, Gone, Liveness, Look, NoExit, OpenError};
+use crate::linux::{self, Exit, Gone, Liveness, NoExit, OpenError};
 use crate::report::{
     self, Analyzer, End, Facts, Figure, Gpu, Line, Report, Settings, Stop, StopReason, Target, Use,
     Utc,
 };
 use crate::split::{self, Broken, Connection, User};
 use crate::store::{Failure, Store};
-use crate::timeline::{Metric, Reading, Readings, Reason, Recorder, Running, Sample};
+use crate::timeline::{Group, Metric, Reading, Readings, Reason, Recorder, Sample};
+use crate::tree::{Found, Tree};
 
 pub const OK: u8 = 0;
 pub const FAILED: u8 = 1;
 pub const USAGE: u8 = 2;
 pub const NOT_OBSERVED: u8 = 3;
 
-const CHECK_MS: u64 = 30_000;
-const LOOK_MS: u64 = 1000;
 /// Keeps looking at many descriptors below 0.1% of one CPU.
 const REST_AFTER_LOOK: u64 = 1000;
+/// Keeps weighing much memory below 1% of one CPU.
+const REST_AFTER_WEIGHING: u64 = 100;
 const EXIT_CAUSE_WAIT: Duration = Duration::from_secs(2);
 const EXIT_CAUSE_STEP: Duration = Duration::from_millis(20);
 /// One tick of the usual CPU clock, which hides anything shorter.
@@ -164,13 +165,40 @@ impl Now {
     }
 }
 
+/// When to repeat something that is too expensive for every sample.
+struct Pace {
+    /// How many times as long as it took to wait afterwards.
+    rest: u64,
+    next_ms: u64,
+    rested_ms: u64,
+}
+
+impl Pace {
+    const SHORTEST_MS: u64 = 1000;
+
+    fn new(rest: u64) -> Pace {
+        Pace {
+            rest,
+            next_ms: 0,
+            rested_ms: 0,
+        }
+    }
+
+    fn is_due(&self, t_ms: u64, interval_ms: u64) -> bool {
+        planned_ms(t_ms, interval_ms) >= self.next_ms && t_ms >= self.rested_ms
+    }
+
+    fn done(&mut self, t_ms: u64, interval_ms: u64, cpu_us: u64) {
+        self.next_ms = planned_ms(t_ms, interval_ms) + Pace::SHORTEST_MS;
+        self.rested_ms = t_ms + cpu_us * self.rest / 1000;
+    }
+}
+
 struct Schedule {
     interval_ms: u64,
     next: u64,
     skipped: u64,
     late: u64,
-    next_look_ms: u64,
-    rested_ms: u64,
 }
 
 fn planned_ms(t_ms: u64, interval_ms: u64) -> u64 {
@@ -184,22 +212,11 @@ impl Schedule {
             next: 0,
             skipped: 0,
             late: 0,
-            next_look_ms: 0,
-            rested_ms: 0,
         }
     }
 
     fn due_ms(&self) -> u64 {
         self.next.saturating_mul(self.interval_ms)
-    }
-
-    fn wants_look(&self, t_ms: u64) -> bool {
-        planned_ms(t_ms, self.interval_ms) >= self.next_look_ms && t_ms >= self.rested_ms
-    }
-
-    fn looked(&mut self, t_ms: u64, cpu_us: u64) {
-        self.next_look_ms = planned_ms(t_ms, self.interval_ms) + LOOK_MS;
-        self.rested_ms = t_ms + cpu_us * REST_AFTER_LOOK / 1000;
     }
 
     /// A sample that is late by more than half an interval would crowd the next
@@ -301,7 +318,7 @@ pub struct Taken {
     pub skipped: u64,
     pub late: u64,
     pub readings: Readings,
-    pub children: Option<Reading<Running>>,
+    pub group: Group,
     /// Present if the sample looked at each descriptor.
     pub graphics: Option<Reading<Device>>,
     pub collector: Option<Use>,
@@ -314,7 +331,6 @@ pub struct Closing {
     pub taken: u64,
     pub skipped: u64,
     pub dropped: u64,
-    pub children: Option<Reading<Running>>,
     pub collector: Option<Use>,
 }
 
@@ -349,14 +365,16 @@ enum Output {
 }
 
 struct Session<'a> {
-    target: linux::Target,
+    tree: Tree,
     signals: &'a Signals,
     output: Output,
     duration_ms: u64,
+    ticks_per_second: u64,
     schedule: Schedule,
+    looks: Pace,
+    weighings: Pace,
     start: Now,
     taken: u64,
-    next_check_ms: u64,
 }
 
 pub fn run(options: Options, user: Option<User>) -> u8 {
@@ -368,6 +386,7 @@ pub fn run(options: Options, user: Option<User>) -> u8 {
         Ok(signals) => signals,
         Err(error) => return fail(FAILED, format!("cannot handle signals: {error}")),
     };
+    linux::allow_many_descriptors();
     let target = match linux::Target::open(options.pid) {
         Ok(target) => target,
         Err(error) => return fail(NOT_OBSERVED, error.message(options.pid, user.is_some())),
@@ -412,22 +431,24 @@ impl Session<'_> {
         duration_ms: Option<u64>,
     ) -> Session<'_> {
         Session {
-            target,
+            tree: Tree::new(target),
             signals,
             output,
             duration_ms: duration_ms.unwrap_or(u64::MAX),
+            ticks_per_second: rustix::param::clock_ticks_per_second(),
             schedule: Schedule::new(interval_ms),
+            looks: Pace::new(REST_AFTER_LOOK),
+            weighings: Pace::new(REST_AFTER_WEIGHING),
             start: now(),
             taken: 0,
-            next_check_ms: 0,
         }
     }
 
     fn begin(&mut self) -> Result<(), Ending> {
-        let pid = self.target.pid;
+        let pid = self.tree.chosen().pid;
         let not_observed = |why: &str| Ending::NotBegun(NOT_OBSERVED, format!("{pid} {why}."));
         self.start = now();
-        let sample = self.target.sample(true);
+        let sample = self.take(self.start);
         // The recording begins when this sample is accepted, so this is the
         // last moment at which a stop request leaves no report.
         if self.signals.stop().is_some() {
@@ -459,7 +480,7 @@ impl Session<'_> {
     }
 
     fn step(&mut self) -> Result<(), Ending> {
-        match self.target.liveness() {
+        match self.tree.chosen().liveness() {
             Liveness::Alive => {}
             Liveness::Exited => return Err(StopReason::TargetExited.into()),
             Liveness::Unknown => return Err(StopReason::IdentityLost.into()),
@@ -487,7 +508,7 @@ impl Session<'_> {
         let wake_ns = self.start.awake_ns.saturating_add(wake_ns);
         let mut wait = Duration::from_nanos(wake_ns.saturating_sub(now().awake_ns));
         let mut fds = vec![
-            PollFd::new(self.target.pidfd(), PollFlags::IN),
+            PollFd::new(self.tree.chosen().pidfd(), PollFlags::IN),
             PollFd::new(&self.signals.wake, PollFlags::IN),
         ];
         match &mut self.output {
@@ -506,9 +527,22 @@ impl Session<'_> {
         }
     }
 
+    fn take(&mut self, at: Now) -> Result<Found, Gone> {
+        let (t_ms, interval_ms) = (at.ms_since(&self.start), self.schedule.interval_ms);
+        let look = self.looks.is_due(t_ms, interval_ms);
+        let weigh = self.weighings.is_due(t_ms, interval_ms);
+        let found = self.tree.sample(t_ms, self.ticks_per_second, look, weigh)?;
+        if let Some(look) = &found.look {
+            self.looks.done(t_ms, interval_ms, look.cpu_us);
+        }
+        if let Some(cpu_us) = found.weighed_us {
+            self.weighings.done(t_ms, interval_ms, cpu_us);
+        }
+        Ok(found)
+    }
+
     fn sample(&mut self, at: Now) -> Result<(), Ending> {
-        let look = self.schedule.wants_look(at.ms_since(&self.start));
-        let sample = self.target.sample(look).map_err(|gone| match gone {
+        let sample = self.take(at).map_err(|gone| match gone {
             Gone::Exited => StopReason::TargetExited,
             Gone::Unknown => StopReason::IdentityLost,
             Gone::Refused => StopReason::AccessLost,
@@ -516,32 +550,19 @@ impl Session<'_> {
         self.hand_over(at, sample)
     }
 
-    fn hand_over(
-        &mut self,
-        at: Now,
-        (readings, look): (Readings, Option<Look>),
-    ) -> Result<(), Ending> {
-        if !readings.belong_to(self.target.start_ticks) {
+    fn hand_over(&mut self, at: Now, found: Found) -> Result<(), Ending> {
+        if !found.readings.belong_to(self.tree.chosen().start_ticks) {
             return Err(StopReason::IdentityLost.into());
         }
         self.taken += 1;
-        let t_ms = at.ms_since(&self.start);
-        let mut children = None;
-        if t_ms >= self.next_check_ms {
-            self.next_check_ms = (t_ms / CHECK_MS + 1) * CHECK_MS;
-            children = self.children();
-        }
-        if let Some(look) = &look {
-            self.schedule.looked(t_ms, look.cpu_us);
-        }
         let mut taken = Taken {
             number: self.taken,
             at,
             skipped: self.schedule.skipped,
             late: self.schedule.late,
-            readings,
-            children,
-            graphics: look.map(|look| look.graphics),
+            readings: found.readings,
+            group: found.group,
+            graphics: found.look.map(|look| look.graphics),
             collector: None,
         };
         match &mut self.output {
@@ -553,13 +574,6 @@ impl Session<'_> {
                 connection.take(taken).map_err(Ending::Broken)
             }
         }
-    }
-
-    fn children(&self) -> Option<Reading<Running>> {
-        let found = self.target.children();
-        // Once the target is gone, its children have other parents, and its
-        // PID may belong to another process.
-        (self.target.liveness() == Liveness::Alive).then_some(found)
     }
 
     fn finish(mut self, ending: Ending) -> u8 {
@@ -582,21 +596,15 @@ impl Session<'_> {
         };
         let at_ms = at.ms_since(&self.start);
         self.schedule.finish(at_ms.min(self.duration_ms));
-        let children = match stop.reason {
-            StopReason::TargetExited => {
-                stop.exit = Some(wait_for_exit_cause(&self.target, self.signals));
-                None
-            }
-            StopReason::IdentityLost => None,
-            _ => self.children(),
-        };
+        if stop.reason == StopReason::TargetExited {
+            stop.exit = Some(wait_for_exit_cause(self.tree.chosen(), self.signals));
+        }
         let mut closing = Closing {
             at,
             stop,
             taken: self.taken,
             skipped: self.schedule.skipped,
             dropped: 0,
-            children,
             collector: None,
         };
         match self.output {
@@ -693,7 +701,12 @@ impl Writer {
         self.start = Some(start);
     }
 
-    fn read_gpu(&mut self, t_ms: u64, at: &Now, found: Option<Reading<Device>>) -> Option<Figures> {
+    fn read_gpu(
+        &mut self,
+        t_ms: u64,
+        found: Option<Reading<Device>>,
+        group: &mut Group,
+    ) -> Option<Figures> {
         let gpu = &mut self.facts.gpu;
         if let Some(found) = &found
             && gpu.used != Reading::Value(true)
@@ -705,7 +718,7 @@ impl Writer {
         }
         if let Some(reader) = &mut self.gpu_reader {
             let planned_ms = planned_ms(t_ms, self.facts.settings.interval_ms);
-            return reader.read(planned_ms, at.awake_ns, gpu);
+            return reader.read(planned_ms, &mut group.parts, gpu);
         }
         let reading = match found? {
             Reading::Value(Device::None) => Reading::Value(0),
@@ -726,7 +739,12 @@ impl Writer {
         }
         let start = self.start.unwrap_or(taken.at);
         let (t_ms, utc_ms) = (taken.at.ms_since(&start), taken.at.utc_ms);
-        if let Some([used, memory]) = self.read_gpu(t_ms, &taken.at, taken.graphics) {
+        let graphics = taken.graphics.take();
+        if let Some(mut figures) = self.read_gpu(t_ms, graphics, &mut taken.group) {
+            if taken.group.is_incomplete {
+                figures = [(); 2].map(|()| Reading::missing(Reason::Failed));
+            }
+            let [used, memory] = figures;
             taken.readings.values[Metric::Gpu as usize] = used;
             taken.readings.values[Metric::GpuMemory as usize] = memory;
         }
@@ -738,14 +756,12 @@ impl Writer {
             skipped: taken.skipped,
             late: taken.late,
             readings: taken.readings,
+            group: taken.group,
         };
         let is_due = self
             .recorder
             .sample(sample)
             .map_err(|_| "a sample belongs to another process.".to_string())?;
-        if let Some(found) = taken.children {
-            self.recorder.children(t_ms, utc_ms, found);
-        }
         self.collector = taken.collector;
         if !is_due {
             return Ok(());
@@ -871,9 +887,6 @@ impl Writer {
             Some(closing) => {
                 let at_ms = closing.at.ms_since(&start);
                 self.recorder.skipped = closing.skipped;
-                if let Some(found) = closing.children {
-                    self.recorder.children(at_ms, closing.at.utc_ms, found);
-                }
                 self.collector = closing.collector;
                 End {
                     at_ms,
@@ -972,26 +985,31 @@ pub mod tests {
     }
 
     #[test]
-    fn a_look_is_followed_by_a_rest() {
-        let looks = |interval_ms: u64, cpu_us: u64| {
-            let mut schedule = Schedule::new(interval_ms);
-            let mut looks = Vec::new();
+    fn expensive_readings_are_followed_by_a_rest() {
+        let times = |rest: u64, interval_ms: u64, cpu_us: u64| {
+            let mut pace = Pace::new(rest);
+            let mut times = Vec::new();
             for number in 0..=12_000 / interval_ms {
                 // Every other sample comes a little late.
                 let t_ms = number * interval_ms + number % 2 * 7;
-                if schedule.wants_look(t_ms) {
-                    schedule.looked(t_ms, cpu_us);
-                    looks.push(number * interval_ms);
+                if pace.is_due(t_ms, interval_ms) {
+                    pace.done(t_ms, interval_ms, cpu_us);
+                    times.push(number * interval_ms);
                 }
             }
-            looks
+            times
         };
+        let looks = |interval_ms, cpu_us| times(REST_AFTER_LOOK, interval_ms, cpu_us);
         let every = |step: usize| (0..=12_000).step_by(step).collect::<Vec<u64>>();
         assert_eq!(looks(100, 400), every(1000));
         assert_eq!(looks(1000, 400), every(1000));
         assert_eq!(looks(5000, 400), every(5000));
         assert_eq!(looks(1000, 5_000), [0, 5000, 11_000]);
         assert_eq!(looks(100, 46_000), [0]);
+
+        let weighings = |cpu_us| times(REST_AFTER_WEIGHING, 1000, cpu_us);
+        assert_eq!(weighings(4_000), every(1000));
+        assert_eq!(weighings(50_000), [0, 5000, 11_000]);
     }
 
     #[test]
@@ -1105,7 +1123,7 @@ pub mod tests {
 
         let (fake, target) = Fake::new("handle");
         let mut session = begin(&fake, target, "report").unwrap();
-        session.target.break_handle();
+        session.tree.chosen_mut().break_handle();
         assert_eq!(reason(&session.record()), StopReason::IdentityLost);
     }
 

@@ -179,7 +179,7 @@ fn a_reused_pid_adds_nothing() {
         (&report["target"]["pid"], &report["target"]["start_ticks"]),
         (&json!(pid), &json!(original))
     );
-    let rss = recent(&report, "rss_bytes");
+    let rss = recent(&report, "memory_bytes");
     assert!(
         rss.len() >= 4 && rss.iter().all(|rss| rss.as_u64().unwrap() < 20 << 20),
         "{rss:?}"

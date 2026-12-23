@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -12,9 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gpu::Device;
 use crate::record::read_clock;
-use crate::timeline::{
-    Child, Exe, KINDS, METRICS, Metric, Reading, Readings, Reason, Running, Values,
-};
+use crate::timeline::{Exe, KINDS, METRICS, Metric, Reading, Readings, Reason, Values};
 
 /// From the kernel's `sched.h`.
 const PF_EXITING: u64 = 0x4;
@@ -36,6 +36,16 @@ fn open_folder(at: impl std::os::fd::AsFd, path: &str) -> Result<OwnedFd, Errno>
     rustix::fs::openat(at, path, flags, Mode::empty())
 }
 
+fn numbers(folder: &OwnedFd) -> Result<Vec<u32>, Errno> {
+    let mut numbers = Vec::new();
+    for entry in Dir::read_from(folder)? {
+        let entry = entry?;
+        let name = entry.file_name().to_str().ok();
+        numbers.extend(name.and_then(|name| name.parse::<u32>().ok()));
+    }
+    Ok(numbers)
+}
+
 fn read(folder: &OwnedFd, path: &str) -> Result<Vec<u8>, Errno> {
     let flags = OFlags::RDONLY | OFlags::CLOEXEC;
     let file = rustix::fs::openat(folder, path, flags, Mode::empty())?;
@@ -43,6 +53,14 @@ fn read(folder: &OwnedFd, path: &str) -> Result<Vec<u8>, Errno> {
     match File::from(file).read_to_end(&mut bytes) {
         Ok(_) => Ok(bytes),
         Err(error) => Err(Errno::from_io_error(&error).unwrap_or(Errno::IO)),
+    }
+}
+
+/// For readings that do not decide whether a process requires root.
+fn beside(reading: Reading<u64>) -> Reading<u64> {
+    match reading.reason() {
+        Some(Reason::Denied) => Reading::missing(Reason::Failed),
+        _ => reading,
     }
 }
 
@@ -78,11 +96,28 @@ pub struct Look {
     pub cpu_us: u64,
 }
 
+/// What a parent takes over from a child that it collects. Page faults tell
+/// whether it did, because every process has some.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Kin {
+    pub parent: u32,
+    pub faults: u64,
+    pub collected_faults: u64,
+}
+
+#[derive(Debug)]
+pub struct Seen {
+    pub readings: Readings,
+    pub look: Option<Look>,
+    pub kin: Kin,
+    pub is_exiting: bool,
+}
+
 #[derive(Debug, PartialEq)]
 struct Stat {
     name: String,
     state: u8,
-    parent: u32,
+    kin: Kin,
     flags: u64,
     cpu_ticks: u64,
     children_cpu_ticks: u64,
@@ -103,13 +138,28 @@ fn parse_stat(bytes: &[u8]) -> Option<Stat> {
     Some(Stat {
         name,
         state: *fields.first()?.as_bytes().first()?,
-        parent: number(4)?.try_into().ok()?,
+        kin: Kin {
+            parent: number(4)?.try_into().ok()?,
+            faults: number(10)?,
+            collected_faults: number(11)?,
+        },
         flags: number(9)?,
         cpu_ticks: number(14)?.checked_add(number(15)?)?,
         children_cpu_ticks: number(16)?.checked_add(number(17)?)?,
         threads: number(20)?,
         start_ticks: number(22)?,
     })
+}
+
+impl Stat {
+    fn is_exiting(&self) -> bool {
+        matches!(self.state, b'Z' | b'X') || self.flags & PF_EXITING != 0
+    }
+
+    fn has_ended(&self) -> bool {
+        // The main thread can end before the others.
+        matches!(self.state, b'Z' | b'X') && self.threads <= 1
+    }
 }
 
 fn after<'a>(bytes: &'a [u8], key: &str) -> Option<&'a [u8]> {
@@ -292,7 +342,7 @@ fn interpret_exit(answer: Result<PidfdInfo, Errno>) -> Option<Exit> {
 pub struct Target {
     pub pid: u32,
     pub start_ticks: u64,
-    root: OwnedFd,
+    root: Rc<OwnedFd>,
     folder: OwnedFd,
     pidfd: OwnedFd,
     fd_size_counts: bool,
@@ -302,6 +352,14 @@ impl Target {
     pub fn open(pid: u32) -> Result<Target, OpenError> {
         let root = open_folder(rustix::fs::CWD, "/proc")
             .map_err(|error| OpenError::System("Cannot open /proc", error))?;
+        let target = Target::attach(Rc::new(root), pid)?;
+        match target.sample(false) {
+            Err(Gone::Refused) => Err(OpenError::Refused),
+            _ => Ok(target),
+        }
+    }
+
+    fn attach(root: Rc<OwnedFd>, pid: u32) -> Result<Target, OpenError> {
         let raw_pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
         let raw_pid = raw_pid.ok_or(OpenError::Absent)?;
 
@@ -310,7 +368,7 @@ impl Target {
         // that. If `stat` can still be read once the pidfd is open, then the
         // PID was not given away in between, and both handles belong to the
         // same process.
-        let folder = open_folder(&root, &pid.to_string());
+        let folder = open_folder(&*root, &pid.to_string());
         let pidfd = pidfd_open(raw_pid, PidfdFlags::empty());
         let stat = match &folder {
             Ok(folder) => read(folder, "stat").ok(),
@@ -328,23 +386,27 @@ impl Target {
         if let Some(error) = classify(pid, opened, alive, owner) {
             return Err(error);
         }
-        let target = match (folder, pidfd, stat) {
-            (Ok(folder), Ok(pidfd), Some(stat)) => Target {
+        match (folder, pidfd, stat) {
+            (Ok(folder), Ok(pidfd), Some(stat)) => Ok(Target {
                 pid,
                 start_ticks: stat.start_ticks,
                 // This process always has open descriptors, so a size of 0
                 // means that the kernel does not count them.
-                fd_size_counts: rustix::fs::statat(&root, "self/fd", AtFlags::empty())
+                fd_size_counts: rustix::fs::statat(&*root, "self/fd", AtFlags::empty())
                     .is_ok_and(|stat| stat.st_size > 0),
                 root,
                 folder,
                 pidfd,
-            },
-            _ => return Err(OpenError::Inconclusive),
-        };
-        match target.sample(false) {
-            Err(Gone::Refused) => Err(OpenError::Refused),
-            _ => Ok(target),
+            }),
+            _ => Err(OpenError::Inconclusive),
+        }
+    }
+
+    pub fn open_child(&self, pid: u32) -> Result<Target, OpenError> {
+        match Target::attach(self.root.clone(), pid) {
+            // It may have ended in between.
+            Err(OpenError::Inconclusive) => Target::attach(self.root.clone(), pid),
+            answer => answer,
         }
     }
 
@@ -357,16 +419,16 @@ impl Target {
     }
 
     /// Checks the process handle last, because an exited process still shows zeros.
-    pub fn sample(&self, look: bool) -> Result<(Readings, Option<Look>), Gone> {
-        let readings = self.read_all(look);
+    pub fn sample(&self, look: bool) -> Result<Seen, Gone> {
+        let seen = self.read_all(look);
         match self.liveness() {
-            Liveness::Alive => readings.ok_or(Gone::Refused),
+            Liveness::Alive => seen.ok_or(Gone::Refused),
             Liveness::Exited => Err(Gone::Exited),
             Liveness::Unknown => Err(Gone::Unknown),
         }
     }
 
-    fn read_all(&self, look: bool) -> Option<(Readings, Option<Look>)> {
+    fn read_all(&self, look: bool) -> Option<Seen> {
         let stat = match read(&self.folder, "stat") {
             Ok(bytes) => parse_stat(&bytes).ok_or(Reason::Failed),
             Err(error) => Err(reason(error)),
@@ -384,8 +446,6 @@ impl Target {
         // Read last: a dying main thread gives up its memory before its
         // descriptors. If the memory is still here, the count was real.
         let status = read(&self.folder, "status");
-        let meminfo = read(&self.root, "meminfo");
-        let vmstat = read(&self.root, "vmstat");
 
         let from_stat = |value: fn(&Stat) -> u64| match &stat {
             Ok(stat) => Reading::Value(value(stat)),
@@ -393,8 +453,7 @@ impl Target {
         };
         let rss = size(&status, "VmRSS:");
         let main_thread_exited = stat.as_ref().is_ok_and(|stat| {
-            matches!(stat.state, b'Z' | b'X')
-                || stat.flags & PF_EXITING != 0
+            stat.is_exiting()
                 || (rss.reason() == Some(Reason::Unsupported) && stat.flags & PF_KTHREAD == 0)
         });
         let unless_exited = |reading| match main_thread_exited {
@@ -414,7 +473,8 @@ impl Target {
             from_stat(|stat| stat.children_cpu_ticks),
         );
         set(Metric::Threads, from_stat(|stat| stat.threads));
-        set(Metric::Rss, unless_exited(rss));
+        set(Metric::Processes, Reading::Value(1));
+        set(Metric::Memory, unless_exited(rss));
         set(Metric::Swap, unless_exited(size(&status, "VmSwap:")));
         set(Metric::PeakRss, unless_exited(size(&status, "VmHWM:")));
         set(Metric::Descriptors, unless_exited(descriptors));
@@ -431,8 +491,6 @@ impl Target {
             Metric::CancelledWriteBytes,
             unless_exited(number(&io, "cancelled_write_bytes:")),
         );
-        set(Metric::HostAvailable, size(&meminfo, "MemAvailable:"));
-        set(Metric::HostOomKills, number(&vmstat, "oom_kill "));
         for (kind, metric) in KINDS.into_iter().enumerate() {
             let reading = match &kinds {
                 Some(Ok((counts, _))) => unless_exited(Reading::Value(counts[kind])),
@@ -479,7 +537,44 @@ impl Target {
             exe,
             values,
         };
-        Some((readings, look))
+        Some(Seen {
+            readings,
+            look,
+            kin: stat.as_ref().map(|stat| stat.kin).unwrap_or_default(),
+            is_exiting: main_thread_exited,
+        })
+    }
+
+    pub fn host(&self) -> [(Metric, Reading<u64>); 2] {
+        let meminfo = read(&self.root, "meminfo");
+        let vmstat = read(&self.root, "vmstat");
+        [
+            (
+                Metric::HostAvailable,
+                beside(size(&meminfo, "MemAvailable:")),
+            ),
+            (Metric::HostOomKills, beside(number(&vmstat, "oom_kill "))),
+        ]
+    }
+
+    /// The share of memory and swap that is this process's own, if whatever it
+    /// has in common with others is divided among them.
+    pub fn weigh(&self) -> [Reading<u64>; 2] {
+        let rollup = read(&self.folder, "smaps_rollup");
+        ["Pss:", "SwapPss:"].map(|key| beside(size(&rollup, key)))
+    }
+
+    /// What is left of a process that has ended, until its parent collects it.
+    pub fn remains(&self) -> Option<(Kin, u64)> {
+        let stat = parse_stat(&read(&self.folder, "stat").ok()?)?;
+        Some((stat.kin, stat.cpu_ticks + stat.children_cpu_ticks))
+    }
+
+    /// It gives up its memory a moment before it ends.
+    pub fn is_ending(&self) -> bool {
+        let stat = read(&self.folder, "stat").ok();
+        let stat = stat.as_deref().and_then(parse_stat);
+        stat.is_none_or(|stat| stat.is_exiting())
     }
 
     fn descriptors(&self) -> Reading<u64> {
@@ -538,30 +633,39 @@ impl Target {
         }
     }
 
-    pub fn children(&self) -> Reading<Running> {
-        let entries = match Dir::read_from(&self.root) {
-            Ok(entries) => entries,
-            Err(error) => return Reading::missing(side_reason(error)),
-        };
+    /// Every thread has its own list of children. The kernel may leave one out
+    /// while others are ending.
+    pub fn children(&self) -> Result<Vec<u32>, Errno> {
+        let threads = open_folder(&self.folder, "task")?;
         let mut children = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(bytes) = read(&self.root, &format!("{pid}/stat")) else {
-                continue;
-            };
-            if let Some(stat) = parse_stat(&bytes)
-                && stat.parent == self.pid
-            {
-                children.push(Child {
-                    pid,
-                    name: stat.name,
-                });
+        for thread in numbers(&threads)? {
+            match read(&threads, &format!("{thread}/children")) {
+                Ok(list) => {
+                    let list = text(&list);
+                    let pids = list.split_whitespace();
+                    children.extend(pids.filter_map(|pid| pid.parse::<u32>().ok()));
+                }
+                Err(Errno::NOENT | Errno::SRCH) => {}
+                Err(error) => return Err(error),
             }
         }
-        children.sort_by_key(|child| child.pid);
-        Reading::Value(children.into_iter().collect())
+        Ok(children)
+    }
+
+    pub fn has_lists_of_children(&self) -> bool {
+        read(&self.root, "thread-self/children").is_ok()
+    }
+
+    /// Every process on the system, by its parent.
+    pub fn all_by_parent(&self) -> Result<BTreeMap<u32, Vec<u32>>, Errno> {
+        let mut by_parent: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for pid in numbers(&self.root)? {
+            let stat = read(&self.root, &format!("{pid}/stat"));
+            if let Some(stat) = stat.ok().as_deref().and_then(parse_stat) {
+                by_parent.entry(stat.kin.parent).or_default().push(pid);
+            }
+        }
+        Ok(by_parent)
     }
 
     /// Counts what is open, in the order of `KINDS`.
@@ -654,6 +758,19 @@ pub fn own_peak_memory() -> Reading<u64> {
     size(&status, "VmHWM:")
 }
 
+/// Every recorded process needs two, and the usual limit is 1,024.
+pub fn allow_many_descriptors() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let Rlimit { maximum, .. } = getrlimit(Resource::Nofile);
+    let _ = setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: maximum,
+            maximum,
+        },
+    );
+}
+
 pub fn is_ignored(signal: i32) -> bool {
     std::fs::read("/proc/self/status").is_ok_and(|status| ignores(&status, signal))
 }
@@ -667,11 +784,13 @@ fn ignores(status: &[u8], signal: i32) -> bool {
 }
 
 pub fn is_running(pid: u32, start_ticks: u64, its_boot_id: &str) -> bool {
-    boot_id().is_ok_and(|now| now == its_boot_id)
-        && std::fs::read(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|bytes| parse_stat(&bytes))
-            .is_some_and(|stat| stat.start_ticks == start_ticks && stat.state != b'Z')
+    boot_id().is_ok_and(|now| now == its_boot_id) && has_not_ended(pid, start_ticks)
+}
+
+pub fn has_not_ended(pid: u32, start_ticks: u64) -> bool {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok();
+    let stat = stat.as_deref().and_then(parse_stat);
+    stat.is_some_and(|stat| stat.start_ticks == start_ticks && !stat.has_ended())
 }
 
 #[cfg(test)]
@@ -728,7 +847,7 @@ pub mod tests {
                 pid: 42,
                 start_ticks: 5000,
                 folder: open_folder(&root, "42").unwrap(),
-                root,
+                root: Rc::new(root),
                 pidfd: handle.into(),
                 fd_size_counts: false,
             };
@@ -762,7 +881,7 @@ pub mod tests {
 
     impl Target {
         pub fn readings(&self) -> Result<Readings, Gone> {
-            self.sample(true).map(|(readings, _)| readings)
+            self.sample(true).map(|seen| seen.readings)
         }
 
         /// The writing end of a pipe without a reader reports only an error.
@@ -794,7 +913,8 @@ pub mod tests {
         let expected = [
             (Metric::Cpu, 150),
             (Metric::ChildrenCpu, 50),
-            (Metric::Rss, 200 * 1024),
+            (Metric::Processes, 1),
+            (Metric::Memory, 200 * 1024),
             (Metric::Swap, 0),
             (Metric::PeakRss, 300 * 1024),
             (Metric::Threads, 3),
@@ -807,11 +927,14 @@ pub mod tests {
             (Metric::ReadBytes, 4096),
             (Metric::WriteBytes, 8192),
             (Metric::CancelledWriteBytes, 1),
-            (Metric::HostAvailable, 7 * 1024),
-            (Metric::HostOomKills, 2),
         ];
+        let host = [
+            (Metric::HostAvailable, Reading::Value(7 * 1024)),
+            (Metric::HostOomKills, Reading::Value(2)),
+        ];
+        assert_eq!(target.host(), host);
         let gpu = [Metric::Gpu, Metric::GpuMemory];
-        assert_eq!(expected.len() + gpu.len(), METRICS.len());
+        assert_eq!(expected.len() + host.len() + gpu.len(), METRICS.len());
         for metric in gpu {
             assert_eq!(get(&readings, metric).reason(), Some(Reason::NotDue));
         }
@@ -840,8 +963,8 @@ pub mod tests {
         assert_eq!(why(Metric::WriteBytes), None);
         assert_eq!(why(Metric::CancelledWriteBytes), Some(Reason::Unsupported));
         assert_eq!(why(Metric::DescriptorLimit), Some(Reason::Failed));
-        assert_eq!(why(Metric::HostOomKills), Some(Reason::Unsupported));
-        assert_eq!(why(Metric::Rss), None);
+        assert_eq!(target.host()[1].1.reason(), Some(Reason::Unsupported));
+        assert_eq!(why(Metric::Memory), None);
         assert_eq!(readings.exe.reason(), Some(Reason::Unsupported));
     }
 
@@ -906,7 +1029,7 @@ pub mod tests {
     #[test]
     fn a_look_finds_an_open_graphics_device() {
         let (fake, target) = Fake::new("card");
-        let graphics = || target.sample(true).unwrap().1.unwrap().graphics;
+        let graphics = || target.sample(true).unwrap().look.unwrap().graphics;
         assert_eq!(graphics(), Reading::Value(Device::None));
         let folder = fake.path.join("42/fd");
         for (fd, path, expected) in [
@@ -922,7 +1045,7 @@ pub mod tests {
     #[test]
     fn a_sample_without_a_look_has_no_counts() {
         let (_fake, target) = Fake::new("no-look");
-        let (readings, look) = target.sample(false).unwrap();
+        let Seen { readings, look, .. } = target.sample(false).unwrap();
         assert!(look.is_none());
         assert_eq!(
             kinds(&readings),
@@ -937,7 +1060,7 @@ pub mod tests {
         // Then the number of descriptors needs no list.
         target.fd_size_counts = true;
         fake.deny("fd");
-        let (readings, look) = target.sample(true).unwrap();
+        let Seen { readings, look, .. } = target.sample(true).unwrap();
         let failed = Reading::missing(Reason::Failed);
         assert_eq!(kinds(&readings), [(); 4].map(|()| failed.clone()));
         assert_eq!(look.unwrap().graphics, Reading::missing(Reason::Failed));
@@ -949,13 +1072,12 @@ pub mod tests {
         let (fake, target) = Fake::new("zombie");
         fake.write("42/stat", &STAT.replace(") S ", ") Z "));
         fake.write("42/status", "Name:\tdemo\nTgid:\t42\n");
-        let (readings, look) = target.sample(true).unwrap();
+        let Seen { readings, look, .. } = target.sample(true).unwrap();
         let exited = Reading::missing(Reason::MainThreadExited);
         assert_eq!(look.unwrap().graphics, exited);
-        for metric in METRICS {
+        for metric in METRICS.into_iter().filter(|metric| !metric.is_host()) {
             let expected = match metric {
-                Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => None,
-                Metric::HostAvailable | Metric::HostOomKills => None,
+                Metric::Processes | Metric::Cpu | Metric::ChildrenCpu | Metric::Threads => None,
                 Metric::Gpu | Metric::GpuMemory => Some(Reason::NotDue),
                 _ => Some(Reason::MainThreadExited),
             };
@@ -975,7 +1097,7 @@ pub mod tests {
         fake.write("42/stat", &STAT.replace("4194304", "2129984"));
         fake.write("42/status", "Name:\tdemo\nTgid:\t42\n");
         let readings = target.readings().unwrap();
-        let why = get(&readings, Metric::Rss).reason();
+        let why = get(&readings, Metric::Memory).reason();
         assert_eq!(why, Some(Reason::Unsupported));
     }
 
@@ -1002,7 +1124,7 @@ pub mod tests {
             (stat.name.as_str(), stat.state),
             ("a) R 1 (b\n\x1b[2J)", b'S')
         );
-        assert_eq!((stat.parent, stat.start_ticks), (1, 5000));
+        assert_eq!((stat.kin.parent, stat.start_ticks), (1, 5000));
 
         let mut bytes = STAT.replace("demo", "a?b").into_bytes();
         bytes[5] = 0xff;
@@ -1137,7 +1259,8 @@ pub mod tests {
 
         let readings = target.readings().unwrap();
         let gpu = [Metric::Gpu, Metric::GpuMemory];
-        for metric in METRICS.into_iter().filter(|m| !gpu.contains(m)) {
+        let of_process = |metric: &Metric| !gpu.contains(metric) && !metric.is_host();
+        for metric in METRICS.into_iter().filter(of_process) {
             assert!(
                 get(&readings, metric).value().is_some(),
                 "{metric:?}: {:?}",
@@ -1242,33 +1365,6 @@ pub mod tests {
                 format!("{thread} is a thread. Use {owner}.")
             );
         });
-    }
-
-    #[test]
-    fn running_children_are_found() {
-        let mut parent = Command::new("sh")
-            .args(["-c", "sleep 60 & echo $!; wait"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        let mut output = std::io::BufReader::new(parent.stdout.take().unwrap());
-        std::io::BufRead::read_line(&mut output, &mut line).unwrap();
-        let pid: u32 = line.trim().parse().unwrap();
-
-        // The child may still be a copy of the shell at this point.
-        let target = Target::open(parent.id()).unwrap();
-        let children = target.children();
-        let children = children.value().unwrap();
-        assert_eq!((children.count, children.names.len()), (1, 1));
-        assert_eq!(children.names[0].pid, pid);
-
-        rustix::process::kill_process(
-            Pid::from_raw(pid as i32).unwrap(),
-            rustix::process::Signal::KILL,
-        )
-        .unwrap();
-        parent.wait().unwrap();
     }
 
     #[test]

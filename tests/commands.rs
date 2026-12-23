@@ -191,6 +191,7 @@ fn quiet_prints_one_line_and_the_summary() {
     let path = home.report_path().unwrap();
     assert_eq!(ended.err, format!("Saved {}\n", path.display()));
     let rows = [
+        "Processes",
         "CPU",
         "Memory",
         "Swap",
@@ -450,11 +451,11 @@ fn reports_are_found_by_name_and_by_path() {
     ended(home.run(&["report", "no.json"])).expect(1);
     ended(home.run(&["report", "./notes.json"])).expect(1);
 
-    let newer = text.replace("\"schema_version\":1", "\"schema_version\":2");
+    let newer = text.replace("\"schema_version\":2", "\"schema_version\":3");
     fs::write(home.reports().join("20380101T000000Z-7.json"), newer).unwrap();
     let refused = ended(home.run(&["report", "2038"])).expect(1);
     assert!(
-        refused.err.contains("version 2") && refused.err.contains("version 1"),
+        refused.err.contains("version 3") && refused.err.contains("version 2"),
         "{refused:?}"
     );
     let list = ended(home.run(&["report", "list"])).expect(0);
