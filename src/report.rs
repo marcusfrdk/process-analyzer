@@ -1756,7 +1756,7 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
 
   1 gap, ";
         assert!(text.contains(expected), "{text}");
-        let expected = "Sockets           11         21         21  ·▁▁▁▁▁▁▁▁▁▁▅▅▅▅▅▅▅▅▅▅████";
+        let expected = "Sockets          8.5         21         21  ·▁▁▁▁▁▁▁▁▁▁▅▅▅▅▅▅▅▅▅▅████";
         assert_eq!(row(&text, "Sockets"), expected);
 
         let text = print(&panel(&recorder, &facts(), 2_400, 77));

@@ -178,7 +178,23 @@ impl Drop for Home {
 }
 
 /// Uses both processes, as under sudo, but without being root.
+///
+/// Like sudo, this closes what a terminal or a CI runner left open, because the
+/// writer refuses to start with it.
 pub fn rehearse(command: &mut Command) {
+    let close = "for fd in /proc/self/fd/*; do \
+                     fd=${fd##*/}; [ $fd -le 2 ] || exec {fd}>&-; \
+                 done; exec \"$@\"";
+    let mut closed = Command::new("bash");
+    closed.args(["-c", close, "bash"]);
+    closed.arg(command.get_program()).args(command.get_args());
+    closed.envs(
+        command
+            .get_envs()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
+    closed.stdout(Stdio::piped()).stderr(Stdio::piped());
+    *command = closed;
     command
         .env("PROCESS_ANALYZER_TEST_SPLIT", "1")
         .env("SUDO_UID", rustix::process::getuid().as_raw().to_string())
@@ -241,6 +257,14 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         if let Some(child) = &mut self.0 {
+            if std::thread::panicking()
+                && let Ok(Some(status)) = child.try_wait()
+                && let Some(mut err) = child.stderr.take()
+            {
+                let mut text = String::new();
+                let _ = err.read_to_string(&mut text);
+                eprintln!("the tool had already ended ({status}): {text}");
+            }
             let _ = child.kill();
             let _ = child.wait();
         }

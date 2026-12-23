@@ -790,10 +790,19 @@ impl Recorder {
     }
 
     fn add_reading(&mut self, metric: Metric, reading: &Reading<u64>, t_ms: u64, slot: usize) {
+        let track = &mut self.tracks[metric as usize];
         if reading.reason() == Some(Reason::NotDue) {
+            // The more is open, the rarer the looks. Counted once each, they
+            // would make the mean of a leak too low.
+            if KINDS.contains(&metric)
+                && track.open_gap.is_none()
+                && let Some(last) = track.total.last
+            {
+                track.total.weighted += last.value;
+                track.total.weight += 1.0;
+            }
             return;
         }
-        let track = &mut self.tracks[metric as usize];
         let stat = &mut self.slots[slot].stats[metric as usize];
 
         if let Some((reason, start_ms)) = track.open_gap
@@ -1084,6 +1093,27 @@ pub mod tests {
         assert_eq!((track.total.n, track.total.mean()), (2, Some(40.0)));
         assert_eq!(track.total.missing(), [(Reason::Failed, 1)].into());
         assert_eq!(track.gaps(2100), (1, 1000));
+    }
+
+    #[test]
+    fn a_count_weighs_until_the_next_look() {
+        let not_due = || Reading::missing(Reason::NotDue);
+        let readings = [
+            (0, Value(10)),
+            (1000, Value(20)),
+            (2000, not_due()),
+            (3000, not_due()),
+            (4000, Value(70)),
+            (5000, FAILED),
+            (6000, not_due()),
+        ];
+        let recorder = record(Metric::Sockets, &readings);
+        let total = &recorder.track(Metric::Sockets).total;
+        assert_eq!((total.n, total.mean()), (3, Some(28.0)));
+        assert_eq!(total.missing(), [(Reason::Failed, 1)].into());
+        let slots = recorder.slots.iter();
+        let looks = slots.map(|slot| slot.stats[Metric::Sockets as usize].n);
+        assert_eq!(looks.sum::<u64>(), 3);
     }
 
     #[test]
