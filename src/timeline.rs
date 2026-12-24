@@ -288,6 +288,9 @@ pub struct Part {
 pub struct Limits {
     pub memory_limit_bytes: Reading<Option<u64>>,
     pub cpu_limit_percent: Reading<Option<f64>>,
+    /// The length of all periods in which the CPU limit was reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_limited_ms: Option<u64>,
     /// Processes killed for lack of memory.
     pub oom_kills: Reading<u64>,
 }
@@ -624,6 +627,8 @@ pub struct Recorder {
     pub limits: Option<Limits>,
     /// The first and the latest count of kills in a container.
     kills: Option<(u64, u64)>,
+    /// The same for `Limits::cpu_limited_ms`.
+    cpu_limited_ms: Option<(u64, u64)>,
     pub name: Option<String>,
     pub exe: Option<Exe>,
     pub name_stat: Stat,
@@ -660,6 +665,7 @@ impl Recorder {
             pss_from_ms: None,
             limits: None,
             kills: None,
+            cpu_limited_ms: None,
             name: None,
             exe: None,
             name_stat: Stat::default(),
@@ -735,6 +741,10 @@ impl Recorder {
         self.add_parts(&group.parts, &readings.values, before, t_ms);
         if let Some(limits) = group.limits {
             self.count_kills(limits.oom_kills.clone());
+            if let Some(latest) = limits.cpu_limited_ms {
+                let first = self.cpu_limited_ms.map_or(latest, |(first, _)| first);
+                self.cpu_limited_ms = Some((first, latest));
+            }
             self.limits = Some(limits);
         }
 
@@ -777,6 +787,11 @@ impl Recorder {
             }
             kills => Reading::Value(kills.unwrap_or(0)),
         }
+    }
+
+    pub fn cpu_limited_ms(&self) -> Option<u64> {
+        let (first, latest) = self.cpu_limited_ms?;
+        Some(latest.saturating_sub(first))
     }
 
     pub fn close(&mut self, taken: Option<u64>) {
@@ -1547,6 +1562,7 @@ pub mod tests {
         Limits {
             memory_limit_bytes: Value(Some(512 * MIB)),
             cpu_limit_percent: Value(Some(200.0)),
+            cpu_limited_ms: None,
             oom_kills,
         }
     }

@@ -16,8 +16,8 @@ use crate::docker;
 use crate::linux::Exit;
 use crate::profile::Profile;
 use crate::timeline::{
-    Event, Exe, LISTED, Limits, Loss, METRICS, Metric, Peak, Point, Reading, Reason, Recorder,
-    SLOTS, Slot, Stat, Values,
+    Event, Exe, KINDS, LISTED, Limits, Loss, METRICS, Metric, Peak, Point, Reading, Reason,
+    Recorder, SLOTS, Slot, Stat, Values,
 };
 use crate::trace::{Call, SystemCalls};
 
@@ -341,7 +341,7 @@ pub struct Processes {
 pub struct Container {
     #[serde(flatten)]
     pub is: docker::Container,
-    /// The kills are those during the recording.
+    /// The kills and the time at the CPU limit are those during the recording.
     #[serde(flatten)]
     pub limits: Limits,
 }
@@ -708,6 +708,7 @@ fn container(is: docker::Container, recorder: &Recorder) -> Container {
             cpu_limit_percent: limits.map_or(Reading::missing(missing), |limits| {
                 limits.cpu_limit_percent.clone()
             }),
+            cpu_limited_ms: recorder.cpu_limited_ms(),
             oom_kills: recorder.oom_kills(),
         },
     }
@@ -1756,6 +1757,8 @@ impl Report {
             }
         }
 
+        notes.extend(self.findings().map(|text| (Style::Alert, text)));
+
         let mut note = |text: String| notes.push((Style::Plain, text));
         let samples = &self.samples;
         if samples.skipped > 0 {
@@ -1820,6 +1823,102 @@ impl Report {
             note(format!("Host: {kills}"));
         }
         notes
+    }
+
+    /// What the figures prove, without a guess about the cause.
+    fn findings(&self) -> impl Iterator<Item = String> {
+        let limits = self.container.as_ref().map(|container| &container.limits);
+        let limited_ms = limits.and_then(|limits| limits.cpu_limited_ms);
+        let limited = limited_ms.unwrap_or(0) as f64 * 100.0 / self.duration_ms.max(1) as f64;
+        // Less than that cannot slow anything down noticeably.
+        let limited = (limited >= 1.0).then(|| {
+            let limited = percent(limited.min(100.0));
+            format!("CPU limit reached {limited} of the time")
+        });
+
+        let highest = |metric| Some(self.total(metric)?.max?.value.0);
+        let soft_limit = self.total(Metric::DescriptorLimit);
+        let soft_limit = soft_limit.and_then(|limit| Some(limit.last?.value.0));
+        // Some programs give up the right to open anything, with a limit of 0.
+        let soft_limit = soft_limit.filter(|limit| *limit > 0.0 && !self.had_children());
+        let is_full = highest(Metric::Descriptors)
+            .zip(soft_limit)
+            .is_some_and(|(open, limit)| open >= limit);
+        let full = is_full.then(|| "Descriptors reached the soft limit".into());
+
+        let mut grew: Vec<_> = ROWS
+            .into_iter()
+            .filter_map(|(label, metric, show)| Some((label, metric, show, self.growth(metric)?)))
+            .collect();
+        let has = |found: &[Metric]| grew.iter().any(|(_, metric, ..)| found.contains(metric));
+        let (kinds, processes) = (has(&KINDS), has(&[Metric::Processes]));
+        grew.retain(|(_, metric, ..)| match metric {
+            Metric::Descriptors => !kinds,
+            Metric::Threads => !processes,
+            _ => true,
+        });
+        let grew = grew.into_iter().map(|(label, _, show, per_ms)| {
+            let units = [("min", 6e4), ("h", 3.6e6), ("day", 8.64e7)];
+            let unit = units.into_iter().find(|(_, ms)| per_ms * ms >= 1.0);
+            let (unit, ms) = unit.unwrap_or(units[2]);
+            format!(
+                "{} kept growing, {}/{unit}",
+                label.trim_start(),
+                show(per_ms * ms)
+            )
+        });
+        limited.into_iter().chain(full).chain(grew)
+    }
+
+    /// By how much per millisecond, if the lowest value rose in each of the last
+    /// seven tenths of the recording or more. Unrelated values are in that order
+    /// once in 5,040 times.
+    fn growth(&self, metric: Metric) -> Option<f64> {
+        const PARTS: usize = 10;
+        const ENOUGH: usize = 7;
+        if metric.is_counter() || metric == Metric::Gpu {
+            return None;
+        }
+        let since_ms = match metric {
+            // Another program, or the change from RSS to PSS, starts anew.
+            Metric::Memory | Metric::Swap if self.container.is_none() => {
+                let program = self.programs.last().map(|program| program.start_ms);
+                let processes = self.processes.as_ref();
+                let shared = processes.and_then(|processes| processes.pss_from_ms);
+                program.max(shared).unwrap_or(0)
+            }
+            _ => 0,
+        };
+        let slots = self
+            .timeline
+            .iter()
+            .filter(|slot| slot.start_ms >= since_ms);
+        let slots: Vec<_> = slots
+            .filter_map(|slot| {
+                let SlotFigures(readings, lowest, ..) = slot.figures.get(metric.name())?;
+                Some((slot.start_ms, *readings, lowest.as_ref()?.0))
+            })
+            .collect();
+        let start = slots.first()?.0;
+        let end = slots.last()?.0.saturating_add(self.slot_ms());
+        let length = end.saturating_sub(start).max(1);
+        let mut lowest = [f64::INFINITY; PARTS];
+        for (at, _, value) in &slots {
+            let part = at.saturating_sub(start).saturating_mul(PARTS as u64) / length;
+            if let Some(part) = lowest.get_mut(part as usize) {
+                *part = part.min(*value);
+            }
+        }
+        let readings = slots.iter().map(|(_, readings, _)| *readings);
+        let readings = readings.fold(0, u64::saturating_add);
+        if readings < 2 * PARTS as u64 || lowest[PARTS - 1].is_infinite() {
+            return None;
+        }
+        let steps = lowest.windows(2).rev();
+        let steps = steps.take_while(|pair| pair[0] < pair[1]).count();
+        let grew = lowest[PARTS - 1] - lowest[PARTS - 1 - steps];
+        let grew_for = length as f64 * steps as f64 / PARTS as f64;
+        (steps + 1 >= ENOUGH).then(|| grew / grew_for)
     }
 
     /// The kernel has such a peak only for each process by itself.
@@ -2596,6 +2695,149 @@ a label  target 42                                       15 Jan 2027 08:00 · 3 
             "Host: 1 out-of-memory kill",
         ];
         assert_eq!(found[found.len() - 2..], expected);
+    }
+
+    fn found(metric: Metric, readings: impl IntoIterator<Item = u64>) -> Vec<String> {
+        let readings: Vec<_> = readings.into_iter().map(Reading::Value).collect();
+        let report = build(&with(metric, &readings), None);
+        report.findings().collect()
+    }
+
+    #[test]
+    fn only_steady_growth_is_a_finding() {
+        const MIB: u64 = 1 << 20;
+        let grew = ["Sockets kept growing, 60/min"];
+        assert_eq!(found(Metric::Sockets, 0..40), grew);
+        let late = |start: u64| (0..40).map(move |n: u64| n.saturating_sub(start));
+        assert_eq!(found(Metric::Sockets, late(11)).len(), 1);
+        assert_eq!(found(Metric::Sockets, late(16)).len(), 0);
+        // A garbage collector lets the memory fall again and again.
+        let sawtooth = |n: u64| (n / 4 * 10 + n % 4 * 50) * MIB;
+        let grew = ["Memory kept growing, 150 MiB/min"];
+        assert_eq!(found(Metric::Memory, (0..40).map(sawtooth)), grew);
+
+        let nothing: [Vec<u64>; 7] = [
+            vec![5; 40],
+            (0..40).rev().collect(),
+            (0..40).map(|n| n.min(30)).collect(),
+            (0..40).map(|n| n % 20).collect(),
+            (0..40).map(|n| n * 7919 % 101).collect(),
+            (0..40).map(|n| n / 5).collect(),
+            (0..19).collect(),
+        ];
+        for readings in nothing {
+            assert!(
+                found(Metric::Sockets, readings.clone()).is_empty(),
+                "{readings:?}"
+            );
+        }
+        assert!(found(Metric::Cpu, (0..40).map(|n| n * n)).is_empty());
+    }
+
+    #[test]
+    fn growth_needs_readings_in_every_part() {
+        let mut readings: Vec<_> = (0..40).map(Reading::Value).collect();
+        readings[21] = FAILED;
+        let one = build(&with(Metric::Sockets, &readings), None);
+        assert_eq!(one.findings().count(), 1);
+        readings[20..24].fill(FAILED);
+        let part = build(&with(Metric::Sockets, &readings), None);
+        assert_eq!(part.findings().count(), 0);
+    }
+
+    #[test]
+    fn a_damaged_report_has_no_growth() {
+        let readings: Vec<_> = (0..40).map(Reading::Value).collect();
+        let mut report = build(&with(Metric::Sockets, &readings), None);
+        report.timeline.reverse();
+        report.timeline[20].start_ms = u64::MAX;
+        assert_eq!(report.findings().count(), 0);
+    }
+
+    #[test]
+    fn slow_growth_has_a_longer_unit() {
+        let readings: Vec<_> = (0..40).map(Reading::Value).collect();
+        let recorder = with(Metric::Sockets, &readings);
+        for (width_ms, pace) in [(60_000, "1/min"), (120_000, "30/h")] {
+            let mut report = build(&recorder, None);
+            for slot in &mut report.timeline {
+                slot.start_ms *= width_ms / 1000;
+            }
+            report.resolution.slot_ms = width_ms;
+            let expected = format!("Sockets kept growing, {pace}");
+            assert_eq!(report.findings().collect::<Vec<_>>(), [expected]);
+        }
+    }
+
+    #[test]
+    fn growth_is_said_once() {
+        let mut recorder = recorder();
+        for n in 0..40 {
+            let mut sample = sample(n + 1, n * 1000);
+            let mut set = |metric: Metric, value| {
+                sample.readings.values[metric as usize] = Reading::Value(value);
+            };
+            set(Metric::Processes, n + 1);
+            set(Metric::Threads, 3 * n);
+            set(Metric::Descriptors, 2 * n);
+            set(Metric::OtherDescriptors, n);
+            recorder.sample(sample).unwrap();
+        }
+        let report = build(&recorder, Some((StopReason::Interrupt, None)));
+        let expected = [
+            "Processes kept growing, 60/min",
+            "Other kept growing, 60/min",
+        ];
+        assert_eq!(report.findings().collect::<Vec<_>>(), expected);
+        assert!(summary(&report).ends_with(&format!("\n\n  {}\n  {}\n", expected[0], expected[1])));
+    }
+
+    #[test]
+    fn a_change_of_what_memory_means_is_not_growth() {
+        let mut recorder = with(
+            Metric::Memory,
+            &(0..40).map(Reading::Value).collect::<Vec<_>>(),
+        );
+        recorder.pss_from_ms = Some(25_000);
+        assert_eq!(build(&recorder, None).findings().count(), 0);
+        recorder.pss_from_ms = Some(15_000);
+        assert_eq!(build(&recorder, None).findings().count(), 1);
+    }
+
+    #[test]
+    fn a_reached_limit_is_a_finding() {
+        let with_limit = |open, limit| {
+            let mut recorder = recorder();
+            let mut sample = sample(1, 0);
+            sample.readings.values[Metric::Descriptors as usize] = Reading::Value(open);
+            sample.readings.values[Metric::DescriptorLimit as usize] = Reading::Value(limit);
+            recorder.sample(sample).unwrap();
+            build(&recorder, None).findings().collect::<Vec<_>>()
+        };
+        let full = ["Descriptors reached the soft limit"];
+        assert_eq!(with_limit(1024, 1024), full);
+        assert_eq!(with_limit(9, 5), full);
+        assert!(with_limit(1023, 1024).is_empty());
+        assert!(with_limit(3, 0).is_empty());
+
+        let mut recorder = recorder();
+        for n in 0..11 {
+            add_container(&mut recorder, 0, 1, Vec::new(), 0);
+            let limits = recorder.limits.as_mut().unwrap();
+            limits.cpu_limited_ms = Some(n);
+        }
+        let mut report = build(&recorder, None);
+        report.container = Some(container(docker::Container::default(), &recorder));
+        for (limited_ms, expected) in [
+            (None, None),
+            (Some(99), None),
+            (Some(3_400), Some("CPU limit reached 34% of the time")),
+            (Some(10_100), Some("CPU limit reached 100% of the time")),
+        ] {
+            report.container.as_mut().unwrap().limits.cpu_limited_ms = limited_ms;
+            let found: Vec<_> = report.findings().collect();
+            assert_eq!(found, Vec::from_iter(expected), "{limited_ms:?}");
+        }
     }
 
     #[test]

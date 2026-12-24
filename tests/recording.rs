@@ -136,6 +136,8 @@ fn more_descriptors_than_the_soft_limit() {
     let count = listed.to_string();
     let expected = ["Descriptors", &count, &count, &count, "soft", "limit", "5"];
     assert_eq!(words, expected);
+    let note = "\n  Descriptors reached the soft limit\n";
+    assert!(ended.out.contains(note), "{}", ended.out);
 }
 
 #[test]

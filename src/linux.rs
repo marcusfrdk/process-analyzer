@@ -805,12 +805,17 @@ impl ControlGroup {
                 Err(error) => Reading::missing(side_reason(error)),
             }
         };
+        let cpu = get("cpu.max");
+        let period_us = cpu.value().and_then(|words| *words.get(1)?);
+        let periods = number(&read(&self.folder, "cpu.stat"), "nr_throttled ");
         Limits {
             memory_limit_bytes: get("memory.max").map(|words| words.first().copied().flatten()),
-            cpu_limit_percent: get("cpu.max").map(|words| match words[..] {
+            cpu_limit_percent: cpu.map(|words| match words[..] {
                 [Some(most), Some(period @ 1..)] => Some(most as f64 * 100.0 / period as f64),
                 _ => None,
             }),
+            cpu_limited_ms: (periods.value().zip(period_us))
+                .map(|(periods, us)| periods.saturating_mul(us) / 1000),
             oom_kills: self.oom_kills(),
         }
     }
@@ -1451,7 +1456,7 @@ pub mod tests {
             ("cgroup.procs", "42\n0\n43\n"),
             (
                 "cpu.stat",
-                "nr_periods 1\nusage_usec 1234567\nuser_usec 9\n",
+                "nr_periods 5\nusage_usec 1234567\nnr_throttled 3\n",
             ),
             ("memory.current", "1000\n"),
             ("memory.stat", "anon 5\nactive_file 7\ninactive_file 300\n"),
@@ -1472,6 +1477,7 @@ pub mod tests {
         let limits = Limits {
             memory_limit_bytes: Reading::Value(None),
             cpu_limit_percent: Reading::Value(None),
+            cpu_limited_ms: Some(300),
             oom_kills: Reading::Value(2),
         };
         assert_eq!(group.limits(), limits);
@@ -1489,14 +1495,14 @@ pub mod tests {
         let limits = Limits {
             memory_limit_bytes: Reading::Value(Some(536_870_912)),
             cpu_limit_percent: Reading::Value(Some(150.0)),
+            cpu_limited_ms: Some(300),
             oom_kills: unsupported(),
         };
         assert_eq!(group.limits(), limits);
         fs::remove_file(fake.path.join("cpu.max")).unwrap();
-        assert_eq!(
-            group.limits().cpu_limit_percent.reason(),
-            unsupported().reason()
-        );
+        let limits = group.limits();
+        assert_eq!(limits.cpu_limit_percent.reason(), unsupported().reason());
+        assert_eq!(limits.cpu_limited_ms, None);
     }
 
     #[test]

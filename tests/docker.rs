@@ -322,6 +322,7 @@ fn the_figures_are_those_of_docker() {
         lines.find(|line| line.starts_with(label)).unwrap()
     };
     assert!(row("  CPU ").ends_with("  limit 150%"), "{}", ended.out);
+    assert!(!ended.out.contains("CPU limit reached"), "{}", ended.out);
     assert!(row("  Memory ").ends_with("  limit 200 MiB"));
     let processes = &report["processes"];
     let own = |which| {
@@ -333,6 +334,26 @@ fn the_figures_are_those_of_docker() {
     let mean = total(&report, "memory_bytes", "mean");
     assert!(own("max") / f64::from(1 << 20) > 59.0, "{processes}");
     assert!((own("mean") + others - mean).abs() < 2.0, "{processes}");
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn a_reached_cpu_limit_is_noted() {
+    let home = Home::new("docker-cpu");
+    let mut image = Image::new(&home, "cpu");
+    let name = image.start(&["--cpus", "0.2"], &["hold", "1"]);
+    let recording = start(&home, &name, &FAST, |_| {});
+    // Takes at least 14 periods of 100 ms, and uses up all but the last one.
+    docker(&["exec", &name, "/pa-test", "burn", "300"]);
+    some_samples();
+    let ended = recording.stop().expect(0);
+    let limited_ms = home.report()["container"]["cpu_limited_ms"].as_u64();
+    assert!(limited_ms.unwrap() >= 1_000, "{limited_ms:?}");
+    assert!(
+        ended.out.contains("\n  CPU limit reached "),
+        "{}",
+        ended.out
+    );
 }
 
 #[test]
