@@ -362,9 +362,7 @@ mod tests {
     fn an_opened_profile_can_contain_anything() {
         let mut report = profiled();
         let profile = report.profile.as_mut().unwrap();
-        for frame in &mut profile.frames {
-            *frame = Frame(Some(7), 9, u64::MAX);
-        }
+        profile.frames.fill(Frame(Some(7), 9, u64::MAX));
         page(&report);
         let profile = report.profile.as_mut().unwrap();
         (profile.stacks, profile.frames) = (0, Vec::new());
